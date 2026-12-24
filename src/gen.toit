@@ -436,7 +436,13 @@ class SchemaType:
     alias := alias-target --on-stack=on-stack
     if alias: return alias.is-object --on-stack=on-stack
     if type: return effective-type == "object"
-    return properties != null or all-of != null or (is-union --on-stack=on-stack)
+    if properties or (is-union --on-stack=on-stack): return true
+    if not all-of or on-stack.contains url: return false
+    // Something like a string with an additional 'maxLength' isn't an object.
+    on-stack.add url
+    result := all-of.subschemas.any: (SchemaType it).is-object --on-stack=on-stack
+    on-stack.remove url
+    return result
 
   convert-from-json expr/toit-gen.Expression --nullable/bool=false -> toit-gen.Expression
       --class-manager/ClassManager
@@ -732,7 +738,9 @@ class Generator_:
         type.all-of.subschemas.do: | sub/Schema |
           sub-type := schema-type sub
           if sub-type.ref:
-            needs-interface_.add sub-type.ref.target.absolute-location
+            parent := sub-type.resolved
+            // A parent without its own class doesn't get an interface either.
+            if parent.is-object and not parent.is-map: needs-interface_.add parent.url
 
     // Unions don't need to be referenced: they can also be used directly as the
     // schema of a property, of list elements, or of map values.
@@ -767,11 +775,11 @@ class Generator_:
         type.discriminator.resolved-mapping.do: | value/string target/Schema |
           add-variant.call value (schema-type target)
       else:
-        // No explicit mapping — derive from variant schema names.
-        // Without discriminator the names are only used as keys.
+        // Without discriminator the values are only used as keys. The names of
+        // the classes aren't unique: '#/$defs/a/$defs/item' and
+        // '#/$defs/b/$defs/item' have the same one.
         type.non-null-variants_.do: | variant/SchemaType |
-          target-class := class-manager[variant.ref.target.absolute-location]
-          add-variant.call target-class.preferred-name variant
+          add-variant.call variant.ref.target.absolute-location.to-string variant
       one-of-mapping_[parent-url] = mapping
 
     reffed.do: | schema/Schema |
@@ -946,10 +954,9 @@ class LibraryGen:
       type.all-of.subschemas.do: | sub/Schema |
         sub-type := run_.schema-type sub
         if not sub-type.ref: continue.do
-        ref-target := sub-type.ref.target
-        ref-target-type := run_.schema-type ref-target
+        ref-target-type := run_.schema-type sub-type.resolved.schema
         run_.gen-type ref-target-type
-        parent-itf := class-manager[ref-target.absolute-location]
+        parent-itf := class-manager[ref-target-type.url]
         if parent-itf and parent-itf.kind == toit-gen.Class.INTERFACE:
           direct-parent-interfaces.add parent-itf
           if not first-parent-type: first-parent-type = ref-target-type
@@ -1084,7 +1091,7 @@ class LibraryGen:
     type.all-of.subschemas.do: | sub/Schema |
       sub-type := run_.schema-type sub
       if sub-type.ref:
-        ref-target-type := run_.schema-type sub-type.ref.target
+        ref-target-type := run_.schema-type sub-type.resolved.schema
         collect-fields-recursive_ ref-target-type
             --target=target
             --declared=declared
@@ -1115,7 +1122,7 @@ class LibraryGen:
     type.all-of.subschemas.do: | sub/Schema |
       sub-type := run_.schema-type sub
       if sub-type.ref:
-        collect-property-names-recursive_ (run_.schema-type sub-type.ref.target)
+        collect-property-names-recursive_ (run_.schema-type sub-type.resolved.schema)
             --result=result
             --seen=seen
       else if sub-type.properties:
