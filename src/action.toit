@@ -763,6 +763,8 @@ Uses the decimal representation of floating-point numbers, as they are written
   floating-point numbers aren't multiples of each other.
 */
 is-multiple-of_ a/num b/num -> bool:
+  // JSON numbers that are too big for a float, like 1e400, are infinite.
+  if b == 0 or not is-finite_ a or not is-finite_ b: return false
   if a is int and b is int: return a % b == 0
   a-decimal := to-decimal_ a
   b-decimal := to-decimal_ b
@@ -779,6 +781,9 @@ is-multiple-of_ a/num b/num -> bool:
     remainder = remainder * 10 % b-digits
     exponent--
   return remainder == 0
+
+is-finite_ n/num -> bool:
+  return n is int or (n as float).is-finite
 
 /** Returns two integers, digits and exponent, so that $n is digits * 10^exponent. */
 to-decimal_ n/num -> List:

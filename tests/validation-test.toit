@@ -26,7 +26,8 @@ test-multiple-of:
       [0.0, 0.1], [0, 0.1], [12391239123, 1e-8], [1e300, 1e-300], [1e21, 8],
       [7.0, 7], [9e18, 9_000_000_000_000_000_000]].do:
     expect-valid {"multipleOf": it[1]} it[0]
-  [[19.995, 0.01], [0.35, 0.1], [3.5, 2], [1, 0.3], [1e-9, 1e-8], [1e300, 7], [1e21, 7], [10, 4e1]].do:
+  [[19.995, 0.01], [0.35, 0.1], [3.5, 2], [1, 0.3], [1e-9, 1e-8], [1e300, 7], [1e21, 7], [10, 4e1],
+      [float.INFINITY, 0.1], [float.INFINITY, 7], [-float.INFINITY, 2], [1, float.INFINITY], [1, 0], [1.5, 0.0]].do:
     expect-valid {"multipleOf": it[1]} it[0] --valid=false
 
 test-null-property:
