@@ -8,6 +8,39 @@ normalize-percent-encoding_ str/string -> string:
   return encoding-url.encode (encoding-url.decode str)
 
 /**
+Normalizes the percent-encoding of a path, query or userinfo.
+
+Contrary to $normalize-percent-encoding_, doesn't encode reserved characters
+  like '&' or '='. An encoded reserved character has a different meaning.
+
+See https://datatracker.ietf.org/doc/html/rfc3986#section-6.2.2.
+*/
+normalize-reserved_ str/string -> string:
+  RESERVED ::= "!\$&'()*+,;=:@/?"
+  // Split the string at the characters that must stay as they are.
+  parts := []
+  start := 0
+  i := 0
+  is-reserved := : 0 <= it < 0x80 and RESERVED.contains (string.from-rune it)
+  while i < str.size:
+    c := str[i] or -1  // Null inside of multi-byte characters.
+    size := 0
+    if is-reserved.call c:
+      size = 1
+    else if c == '%' and i + 3 <= str.size:
+      decoded := int.parse str[i + 1..i + 3] --radix=16 --if-error=: -1
+      if is-reserved.call decoded: size = 3
+    if size == 0:
+      i++
+      continue
+    parts.add (normalize-percent-encoding_ str[start..i])
+    parts.add str[i..i + size].to-ascii-upper
+    i += size
+    start = i
+  parts.add (normalize-percent-encoding_ str[start..])
+  return parts.join ""
+
+/**
 A URI reference.
 
 Either a URI or a relative URI.
@@ -60,12 +93,10 @@ class UriReference:
     // The authority must start with two slashes.
     authority/string? := null
     if str.size >= 2 and str[0] == '/' and str[1] == '/':
-      for i := 2; i < str.size; i++:
-        c := str[i]
-        if c == '/' or c == '\\' or c == '?' or c == '#':
-          authority = str[2..i]
-          str = str[i..]
-          break
+      end := 2
+      while end < str.size and str[end] != '/' and str[end] != '\\': end++
+      authority = str[2..end]
+      str = str[end..]
 
     // The path is everything that's left.
     path := str
@@ -167,8 +198,10 @@ class UriReference:
           buffer[source-pos + 2] == '.' and
           (buffer[source-pos + 3] == '/' or buffer[source-pos + 3] == 0):
         source-pos += 3
-        while target-pos > 0 and buffer[target-pos] != '/':
+        buffer[source-pos] = '/'
+        while target-pos > 0:
           target-pos--
+          if buffer[target-pos] == '/': break
         continue
 
       // If the input is just "." or ".." then remove it.
@@ -268,15 +301,11 @@ class UriReference:
     return (Authority.parse authority).normalize.to-string
 
   static normalize-path path/string -> string:
-    // TODO(florian): have a normalize-percent-encoding-path that handles '/'.
-    if path == "": return ""
-    segments := path.split "/"
-    segments.map --in-place: normalize-percent-encoding_ it
-    return segments.join "/"
+    return normalize-reserved_ path
 
   static normalize-query query/string? -> string?:
     if not query: return null
-    return normalize-percent-encoding_ query
+    return normalize-reserved_ query
 
   static normalize-fragment fragment/string? -> string?:
     if not fragment: return null
@@ -319,10 +348,12 @@ class Authority:
       // IPv6 address.
       close-bracket-index := str.index-of "]"
       if close-bracket-index == -1: throw "Invalid authority: missing closing bracket"
-      host = str[1..close-bracket-index]
+      host = str[..close-bracket-index + 1]
       str = str[close-bracket-index + 1..]
       if str.starts-with ":":
         port = int.parse str[1..]
+      else if str == "":
+        port = null
       else:
         throw "Invalid authority: trailing characters after IPv6 address"
     else:
@@ -355,7 +386,7 @@ class Authority:
 
   static normalize-userinfo userinfo/string? -> string?:
     if not userinfo: return null
-    return normalize-percent-encoding_ userinfo
+    return normalize-reserved_ userinfo
 
   static normalize-host host/string -> string:
     // Replace RFC 4007 IPv6 Zone ID delimiter '%' with '%25' from RFC 6874.
@@ -374,7 +405,6 @@ class Authority:
         // Don't normalize the casing of the Zone ID.
         lowered := host[..percent-index].to-ascii-lower
         rest := host[percent-index..]
-        host = "$lowered$rest"
-    else:
-      host = host.to-ascii-lower
-    return normalize-percent-encoding_ host
+        return "$lowered$rest"
+      return host.to-ascii-lower
+    return normalize-percent-encoding_ host.to-ascii-lower
