@@ -1,10 +1,16 @@
 {
-  "JSON-Schema-Test-Suite/tests/draft2020-12/multipleOf.json": {
-    "by small number": {
-      "0.0075 is multiple of 0.0001": true
-    },
-    "small multiple of large integer": {
-      "any integer is a multiple of 1e-8": true
+  "JSON-Schema-Test-Suite/validation/tests/pattern.json": {
+    "pattern with Unicode property escape requires unicode mode": {
+      "ASCII letters match": true,
+      "Non-ASCII letters match": true,
+      "Digits do not match": true
+    }
+  },
+  "JSON-Schema-Test-Suite/validation/tests/patternProperties.json": {
+    "patternProperties with Unicode property escape": {
+      "Unicode letter property name matches": true,
+      "Unicode letter property name matches but value type is incorrect": true,
+      "Non-letter property name does not match pattern": true
     }
   }
 }

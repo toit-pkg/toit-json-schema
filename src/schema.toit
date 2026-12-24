@@ -261,7 +261,9 @@ class SchemaResource_:
     id = id.trim --right "#"
     new-uri := UriReference.parse id
     if not new-uri.is-absolute:
-      new-uri = new-uri.resolve --base=parent.schema-resource.uri
+      base/UriReference? := parent ? parent.schema-resource.uri : base-uri
+      // Without a base, the ID stays relative.
+      if base: new-uri = new-uri.resolve --base=base
     new-uri = new-uri.normalize
     this.uri = new-uri
 
@@ -275,12 +277,16 @@ class SchemaResource_:
     //  Inherit from parent if there is one, otherwise use the default ones.
     specified-schema := o is Map and o.get "\$schema"
     if specified-schema or not parent:
-      meta-uri := specified-schema or build-context.default-vocabulary-uri
+      meta-uri/string := specified-schema or build-context.default-vocabulary-uri
+      meta-uri = meta-uri.trim --right "#"
       dialect := DIALECTS_.get meta-uri
       if not dialect:
         meta-schema := build-context.resource-loader.load meta-uri
         if meta-schema is Map:
           dialect = meta-schema.get "\$vocabulary"
+        if not dialect:
+          // For example the meta-schemas of draft-07 and older.
+          throw "Unsupported dialect: $meta-uri"
       vocabularies = {:}
       dialect.do: | vocabulary-uri/string required/bool |
         vocabulary := KNOWN-VOCABULARIES_.get vocabulary-uri

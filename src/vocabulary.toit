@@ -502,16 +502,17 @@ class VocabularyOpenApi implements Vocabulary:
       context.discriminators.add [discriminator, schema]
       schema.add-applicator discriminator
 
-  static flatten_ schema/Schema tree/Map --seen/Set --result/List -> none:
+  static flatten_ schema/Schema tree/Map --on-stack/Set --result/Set -> none:
     absolute-location := schema.absolute-location
-    if seen.contains absolute-location:
+    if on-stack.contains absolute-location:
       throw "Recursive all-of loop"
-    seen.add absolute-location
     parents := tree.get absolute-location
     if not parents: return
+    on-stack.add absolute-location
     parents.do: | parent/Schema |
-      flatten_ parent tree --seen=seen --result=result
+      flatten_ parent tree --on-stack=on-stack --result=result
       result.add parent
+    on-stack.remove absolute-location
 
   /**
   Computes the all-of hierarchy.
@@ -563,7 +564,7 @@ class VocabularyOpenApi implements Vocabulary:
     all-of-hierarchy-parents := {:}
     all-of-hierarchy.do: | parent-url/UriReference children/List |
       children.do: | child/Schema |
-        all-of-hierarchy-parents[child.absolute-location] = parent-url
+        (all-of-hierarchy-parents.get child.absolute-location --init=:[]).add parent-url
 
     one-of-schemas := {:}  // From schema-uri to list of options.
     all-of-schemas := {:}  // From schema-UriReference to Discriminator.
@@ -590,7 +591,8 @@ class VocabularyOpenApi implements Vocabulary:
         // This discriminator will do the job of the x-of.
         x-of.is-disabled = true
 
-        implicit-targets = x-of.subschemas.map: | subschema/Schema |
+        implicit-targets = []
+        x-of.subschemas.do: | subschema/Schema |
           // Find the 'ref' in the subschema.
           target/Schema? := null
           actions := subschema.actions
@@ -604,7 +606,8 @@ class VocabularyOpenApi implements Vocabulary:
               if not target:
                 throw "Unresolved target for ref that is used in discriminator."
               break
-          target
+          // Inline schemas aren't considered when there is a discriminator.
+          if target: implicit-targets.add target
       else:
         // The schema containing this discriminator doesn't have any
         // x-of keyword. This means we need to use all "parents" (having
@@ -613,8 +616,9 @@ class VocabularyOpenApi implements Vocabulary:
         // just find schemas that have the discriminator-keyword as transitive
         // 'allOf'.
         // See https://github.com/OAI/OpenAPI-Specification/issues/3591.
-        implicit-targets = []
-        flatten_ schema all-of-hierarchy --seen={} --result=implicit-targets
+        flattened := {}
+        flatten_ schema all-of-hierarchy --on-stack={} --result=flattened
+        implicit-targets = flattened.to-list
         schema.all-of-discriminator = discriminator
         implicit-targets.do: | child/Schema |
             child.all-of-discriminator = discriminator
@@ -622,14 +626,15 @@ class VocabularyOpenApi implements Vocabulary:
       inverted-mapping := {:}
       if discriminator.mapping:
         discriminator.mapping.do: | key/any value/UriReference |
-          inverted-mapping[value] = key
+          // There can be more than one value for the same schema.
+          (inverted-mapping.get value --init=:[]).add key
 
       resolved-mapping := {:}
 
       implicit-targets.do: | schema/Schema |
-        explicit-mapping/string? := inverted-mapping.get schema.absolute-location
-        if explicit-mapping:
-          resolved-mapping[explicit-mapping] = schema
+        explicit-values/List? := inverted-mapping.get schema.absolute-location
+        if explicit-values:
+          explicit-values.do: | value/string | resolved-mapping[value] = schema
         else:
           // Find the implicit name of the schema.
           segments := schema.json-pointer.segments

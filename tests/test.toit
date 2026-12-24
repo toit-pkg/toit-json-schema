@@ -17,19 +17,16 @@ success-counter := 0
 expected-fail-counter := 0
 unexpected-succeed-counter := 0
 
-class TestLoader extends json-schema.HttpResourceLoader:
-  static LOCALHOST-PREFIX ::= "http://localhost:1234/"
-  remote-path/string?
+/** The version of the specification that we test. */
+VERSION ::= 2020
 
-  constructor .remote-path:
+class TestLoader extends json-schema.HttpResourceLoader:
+  external-schemas/Map
+
+  constructor .external-schemas:
 
   load url/string:
-    if remote-path and url.starts-with LOCALHOST-PREFIX:
-      local-path := url[LOCALHOST-PREFIX.size..]
-      content := file.read-contents "$remote-path/$local-path"
-      return json.decode content
-    else:
-      return super url
+    return external-schemas.get url --if-absent=: super url
 
 main args:
   cmd := cli.Command "test"
@@ -38,10 +35,6 @@ main args:
             --help="Path to a file with expected failures."
       ]
       --rest=[
-        cli.Option "remote-path"
-            --help="Path to the directory with remote resources."
-            --type="directory"
-            --required,
         cli.Option "tests"
             --help="Path to a directory containing tests."
             --type="directory-or-file"
@@ -52,7 +45,6 @@ main args:
   cmd.run args
 
 run invocation/cli.Invocation:
-  remote-path/string := invocation["remote-path"]
   tests/string := invocation["tests"]
 
   expected-failures-path := invocation["expected-failures"]
@@ -63,20 +55,14 @@ run invocation/cli.Invocation:
   else:
     expected-failures = {:}
 
-  resource-loader := TestLoader remote-path
-
   if file.is-file tests:
-    run-test-file tests
-        --resource-loader=resource-loader
-        --expected-failures=expected-failures
+    run-test-file tests --expected-failures=expected-failures
   else:
     stream := directory.DirectoryStream tests
     while entry := stream.next:
       file-path := "$tests/$entry"
       if file.is-file file-path:
-        run-test-file file-path
-            --resource-loader=resource-loader
-            --expected-failures=expected-failures
+        run-test-file file-path --expected-failures=expected-failures
     stream.close
   print "Success: $success-counter/$total-counter ($expected-fail-counter expected failures)"
   if unexpected-succeed-counter > 0:
@@ -87,14 +73,26 @@ run invocation/cli.Invocation:
   else:
     exit 0
 
-run-test-file file-path/string
-    --resource-loader/json-schema.ResourceLoader
-    --expected-failures/Map
-:
+/**
+Whether a test case with the given $compatibility applies to $VERSION.
+
+See the README of the test suite.
+*/
+is-compatible compatibility/string? -> bool:
+  if not compatibility: return true
+  result := true
+  (compatibility.split ",").do: | constraint/string |
+    version := int.parse ((constraint.trim --left "<").trim --left "=")
+    if constraint.starts-with "<=": result = VERSION <= version
+    else if constraint.starts-with "=": result = VERSION == version
+    else: result = VERSION >= version
+    if VERSION <= version: return result
+  return result
+
+run-test-file file-path/string --expected-failures/Map:
   test-json := json.decode (file.read-contents file-path)
   already-printed := false
-  run-tests test-json
-      --resource-loader=resource-loader
+  run-tests test-json["tests"]
       --expected-failures=(expected-failures.get file-path or {:})
       --print-header=:
         if not already-printed:
@@ -102,10 +100,13 @@ run-test-file file-path/string
           print "Running $file-path"
 
 run-tests test-json/List
-    --resource-loader/json-schema.ResourceLoader
     --expected-failures/Map
     [--print-header]:
   test-json.do: | entry/Map |
+    if not is-compatible (entry.get "compatibility"): continue.do
+    // By default, the format is only an annotation.
+    if (entry.get "tags" --if-absent=: []).contains "format-assertion": continue.do
+    resource-loader := TestLoader (entry.get "externalSchemas" --if-absent=: {:})
     suite-expected-failures := expected-failures.get entry["description"] or {:}
     total-counter += entry["tests"].size
 
@@ -121,8 +122,9 @@ run-tests test-json/List
     if exception:
       print-suite.call
       print "    Suite schema construction failed: $exception"
+      entry["tests"].do: | test/Map |
+        if suite-expected-failures.get test["description"]: expected-fail-counter++
       continue.do
-    else:
     entry["tests"].do: | test/Map |
       expected-to-fail := suite-expected-failures.get test["description"] --if-absent=: false
       result/json-schema.Result? := null
