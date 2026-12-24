@@ -265,14 +265,20 @@ class SchemaType:
   type/Type? := null
   description-annotation/Annotation? := null
   discriminator/Discriminator? := null
+  // The URLs of unions that are kept as JSON, as their variants can't be distinguished.
+  undecidable-unions_/Set
 
-  constructor .schema:
+  constructor .schema --undecidable-unions/Set={}:
+    undecidable-unions_ = undecidable-unions
     builder := SchemaTypeBuilder_ this
     schema.actions.do: | action/Action |
       action.accept builder
 
   url -> UriReference:
     return schema.absolute-location
+
+  type-of_ schema/Schema -> SchemaType:
+    return SchemaType schema --undecidable-unions=undecidable-unions_
 
   /**
   The schema that determines the type of this schema, or null if it has its own.
@@ -283,11 +289,11 @@ class SchemaType:
   The $on-stack set has the URLs of unions that are already being looked at.
   */
   alias-target --on-stack/Set={} -> SchemaType?:
-    if ref: return SchemaType ref.target
+    if ref: return type-of_ ref.target
     if type or properties: return null
     if all-of:
       if all-of.subschemas.size != 1 or any-of or one-of: return null
-      sub := SchemaType all-of.subschemas.first
+      sub := type-of_ all-of.subschemas.first
       // If the entry has a class, then this schema has its own one, too.
       return (sub.is-object --on-stack=on-stack) ? null : sub
     variants := non-null-variants_
@@ -304,12 +310,12 @@ class SchemaType:
   non-null-variants_ -> List:
     x-of := one-of or any-of
     if not x-of: return []
-    variants := x-of.subschemas.map: SchemaType it
+    variants := x-of.subschemas.map: type-of_ it
     return variants.filter: | variant/SchemaType | not variant.is-null_
 
   allows-null-variant_ -> bool:
     x-of := one-of or any-of
-    return x-of != null and (x-of.subschemas.any: (SchemaType it).is-null_)
+    return x-of != null and (x-of.subschemas.any: (type-of_ it).is-null_)
 
   is-null_ -> bool:
     return type != null and type.types == ["null"]
@@ -322,6 +328,7 @@ class SchemaType:
   */
   is-union --on-stack/Set={} -> bool:
     if not one-of and not any-of: return false
+    if undecidable-unions_.contains url: return false
     // A variant may use the union in its own `allOf`.
     if on-stack.contains url: return true
     if alias-target --on-stack=on-stack: return false
@@ -440,7 +447,7 @@ class SchemaType:
     if not all-of or on-stack.contains url: return false
     // Something like a string with an additional 'maxLength' isn't an object.
     on-stack.add url
-    result := all-of.subschemas.any: (SchemaType it).is-object --on-stack=on-stack
+    result := all-of.subschemas.any: (type-of_ it).is-object --on-stack=on-stack
     on-stack.remove url
     return result
 
@@ -455,7 +462,7 @@ class SchemaType:
           --class-manager=class-manager
           --gen-ref=gen-ref
     if effective-type == "array" and items and items.items:
-      element-type := SchemaType items.items
+      element-type := type-of_ items.items
       if not element-type.is-primitive:
         it-def := toit-gen.VarDefinition.it
         it-ref := toit-gen.Ref it-def
@@ -468,7 +475,7 @@ class SchemaType:
         return wrap-null-safe_ expr (toit-gen.Call expr "map" --arguments=[block]) --nullable=nullable
     if not is-object: return expr
     if is-typed-map:
-      value-type := SchemaType properties.additional
+      value-type := type-of_ properties.additional
       value-def := toit-gen.VarDefinition.parameter "v"
       value-ref := toit-gen.Ref value-def
       element-conversion := value-type.convert-from-json value-ref
@@ -499,7 +506,7 @@ class SchemaType:
     alias := alias-target
     if alias: return alias.convert-to-json expr --nullable=nullable
     if effective-type == "array" and items and items.items:
-      element-type := SchemaType items.items
+      element-type := type-of_ items.items
       if not element-type.is-primitive:
         it-def := toit-gen.VarDefinition.it
         it-ref := toit-gen.Ref it-def
@@ -510,7 +517,7 @@ class SchemaType:
         return wrap-null-safe_ expr (toit-gen.Call expr "map" --arguments=[block]) --nullable=nullable
     if not is-object: return expr
     if is-typed-map:
-      value-type := SchemaType properties.additional
+      value-type := type-of_ properties.additional
       value-def := toit-gen.VarDefinition.parameter "v"
       value-ref := toit-gen.Ref value-def
       element-conversion := value-type.convert-to-json value-ref
@@ -653,6 +660,8 @@ class Generator_:
   one-of-discriminator_/Map ::= {:}  // From UriReference to string.
   // Maps oneOf schema URLs to discriminator value → variant URL.
   one-of-mapping_/Map ::= {:}  // From UriReference to Map<string, UriReference>.
+  // The URLs of unions that are kept as JSON.
+  undecidable-unions_/Set ::= {}  // Of UriReference.
   // Maps schema URLs to Schema objects (populated during run).
   schema-by-url_/Map ::= {:}  // From UriReference to Schema.
   // Per-library generation state, keyed by toit-gen.Library identity.
@@ -672,7 +681,7 @@ class Generator_:
   */
   schema-type schema/Schema -> SchemaType:
     return schema-types_.get schema.absolute-location --init=:
-      SchemaType schema
+      SchemaType schema --undecidable-unions=undecidable-unions_
 
   /**
   Returns a $Models facade over the classes this run generated.
@@ -745,6 +754,15 @@ class Generator_:
     // Unions don't need to be referenced: they can also be used directly as the
     // schema of a property, of list elements, or of map values.
     unions := ref-visitor.visited.filter: | schema/Schema | (schema-type schema).is-union
+    // If the variants of a union without a name can't be distinguished, keep its
+    // values as JSON. For the other ones $LibraryGen.gen-one-of-base_ throws.
+    unions = unions.filter: | schema/Schema |
+      type := schema-type schema
+      is-decidable := type.discriminator
+          or ref-visitor.ref-targets.contains schema
+          or (order-variants_ (type.non-null-variants_.map: it.resolved) --if-undecidable=: null) != null
+      if not is-decidable: undecidable-unions_.add type.url
+      is-decidable
     union-urls := {}
     unions.do: | schema/Schema | union-urls.add schema.absolute-location
 
@@ -786,6 +804,90 @@ class Generator_:
       type := schema-type schema
       gen-type type
 
+  /**
+  Orders the variants of a discriminator-less oneOf for heuristic dispatch.
+
+  Dispatch tests the variants in the returned order; a variant matches when
+    the input contains all of the variant's required properties.
+
+  Variants are peeled off in rounds: a variant is peeled when no other
+    remaining variant declares a superset of its required properties — an
+    input belonging to a variant that is checked later can then never
+    contain all of the peeled variant's required properties. Since peeling
+    repeats on the remaining variants, a variant only needs to be
+    distinguishable from the variants checked after it. In particular a
+    variant whose required set is a strict subset of another's is simply
+    checked after the other one.
+
+  Calls $if-undecidable when a round cannot peel any variant: the remaining
+    variants are not statically distinguishable (e.g. two variants with the
+    same required properties).
+
+  The $variant-types are of type $SchemaType. Returns a list of $OneOfVariant_
+    in dispatch order.
+  */
+  order-variants_ variant-types/List [--if-undecidable] -> List?:
+    variants := variant-types.map: | variant-type/SchemaType |
+      required := required-set_ variant-type
+      declared := {}
+      declared.add-all required
+      collect-property-names-recursive_ variant-type --result=declared --seen={}
+      OneOfVariant_ variant-type.url --required=required --declared=declared
+
+    ordered := []
+    remaining := variants
+    while not remaining.is-empty:
+      peeled := remaining.filter: | variant/OneOfVariant_ |
+        remaining.every: | other/OneOfVariant_ |
+          // Note that 'identical' skips the variant itself, but not other
+          // variants that happen to have equal sets.
+          (identical variant other) or not (is-subset_ variant.required other.declared)
+      if peeled.is-empty: return if-undecidable.call remaining
+      ordered.add-all peeled
+      remaining = remaining.filter: | variant/OneOfVariant_ |
+        not (peeled.any: identical it variant)
+    return ordered
+
+  /**
+  Walks $type's allOf chain transitively and adds every property name it
+    encounters to $result. Used to compute the set of members an interface
+    inherits via `extends` (so the interface body can skip redeclaring them).
+
+  The $seen set guards against cyclic \$ref chains: schemas whose URL is
+    already in $seen are skipped.
+  */
+  collect-property-names-recursive_ type/SchemaType --result/Set --seen/Set -> none:
+    if seen.contains type.url: return
+    seen.add type.url
+    if type.properties and type.properties.properties:
+      type.properties.properties.do: | name/string _ |
+        result.add name
+    if not type.all-of: return
+    type.all-of.subschemas.do: | sub/Schema |
+      sub-type := schema-type sub
+      if sub-type.ref:
+        collect-property-names-recursive_ (schema-type sub-type.resolved.schema)
+            --result=result
+            --seen=seen
+      else if sub-type.properties:
+        collect-property-names-recursive_ sub-type --result=result --seen=seen
+
+  /** The names of all required properties, including the ones from `allOf`. */
+  required-set_ type/SchemaType --seen/Set={} -> Set:
+    result := {}
+    if seen.contains type.url: return result
+    seen.add type.url
+    if type.required: result.add-all type.required.properties
+    if type.ref: result.add-all (required-set_ (schema-type type.ref.target) --seen=seen)
+    if type.all-of:
+      type.all-of.subschemas.do: | sub/Schema |
+        result.add-all (required-set_ (schema-type sub) --seen=seen)
+    return result
+
+  static is-subset_ a/Set b/Set -> bool:
+    a.do: if not b.contains it: return false
+    return true
+
   library-gen-for-url_ uri/UriReference -> LibraryGen:
     library/toit-gen.Library := library-for-uri_.call uri
     library-of-class_[uri] = library
@@ -812,13 +914,12 @@ A oneOf variant prepared for heuristic (discriminator-less) dispatch.
 */
 class OneOfVariant_:
   url/UriReference
-  clazz/toit-gen.Class
   // The property names the variant requires.
   required/Set
   // All property names the variant declares (required and optional).
   declared/Set
 
-  constructor .url .clazz --.required --.declared:
+  constructor .url --.required --.declared:
 
 class LibraryGen:
   library/toit-gen.Library
@@ -1055,7 +1156,7 @@ class LibraryGen:
       // and own/inline must be declared.
       inherited-via-extends/Set := {}
       if first-parent-type:
-        collect-property-names-recursive_ first-parent-type
+        run_.collect-property-names-recursive_ first-parent-type
             --result=inherited-via-extends
             --seen={}
       gen-interface-members_ public-clazz
@@ -1103,30 +1204,6 @@ class LibraryGen:
             --declared=declared
             --property-fields=property-fields
             --seen=seen
-
-  /**
-  Walks $type's allOf chain transitively and adds every property name it
-    encounters to $result. Used to compute the set of members an interface
-    inherits via `extends` (so the interface body can skip redeclaring them).
-
-  The $seen set guards against cyclic \$ref chains: schemas whose URL is
-    already in $seen are skipped.
-  */
-  collect-property-names-recursive_ type/SchemaType --result/Set --seen/Set -> none:
-    if seen.contains type.url: return
-    seen.add type.url
-    if type.properties and type.properties.properties:
-      type.properties.properties.do: | name/string _ |
-        result.add name
-    if not type.all-of: return
-    type.all-of.subschemas.do: | sub/Schema |
-      sub-type := run_.schema-type sub
-      if sub-type.ref:
-        collect-property-names-recursive_ (run_.schema-type sub-type.resolved.schema)
-            --result=result
-            --seen=seen
-      else if sub-type.properties:
-        collect-property-names-recursive_ sub-type --result=result --seen=seen
 
   /**
   Populates an interface declaration with abstract getter signatures (one per
@@ -1233,7 +1310,7 @@ class LibraryGen:
       // cases at runtime.
       ordered := order-variants-for-dispatch_ type mapping
       ordered.do: | variant/OneOfVariant_ |
-        from-json-call := toit-gen.Call (toit-gen.Ref variant.clazz) "from-json"
+        from-json-call := toit-gen.Call (toit-gen.Ref class-manager[variant.url]) "from-json"
             --arguments=[toit-gen.Ref data-arg]
         condition/toit-gen.Expression? := null
         variant.required.do: | prop-name/string |
@@ -1265,70 +1342,19 @@ class LibraryGen:
     return run_.schema-type schema
 
   /**
-  Orders the variants of a discriminator-less oneOf for heuristic dispatch.
+  Finds the dispatch order for the variants of the discriminator-less $base-type.
 
-  Dispatch tests the variants in the returned order; a variant matches when
-    the input contains all of the variant's required properties.
-
-  Variants are peeled off in rounds: a variant is peeled when no other
-    remaining variant declares a superset of its required properties — an
-    input belonging to a variant that is checked later can then never
-    contain all of the peeled variant's required properties. Since peeling
-    repeats on the remaining variants, a variant only needs to be
-    distinguishable from the variants checked after it. In particular a
-    variant whose required set is a strict subset of another's is simply
-    checked after the other one.
-
-  Throws at codegen when a round cannot peel any variant: the remaining
-    variants are not statically distinguishable (e.g. two variants with the
-    same required properties). This is user-fixable: add a discriminator on
-    $base-type.
-
-  Returns a list of $OneOfVariant_ in dispatch order.
+  Throws if the variants aren't statically distinguishable. This is
+    user-fixable: add a discriminator on $base-type.
   */
   order-variants-for-dispatch_ base-type/SchemaType mapping/Map -> List:
-    variants := []
+    variant-types := []
     mapping.do: | _/string variant-url/UriReference |
-      clazz := class-manager[variant-url]
       variant-type := find-variant-type_ variant-url
-      if not clazz or not variant-type: continue.do
-      required := required-set_ variant-type
-      declared := {}
-      declared.add-all required
-      collect-property-names-recursive_ variant-type --result=declared --seen={}
-      variants.add (OneOfVariant_ variant-url clazz --required=required --declared=declared)
-
-    ordered := []
-    remaining := variants
-    while not remaining.is-empty:
-      peeled := remaining.filter: | variant/OneOfVariant_ |
-        remaining.every: | other/OneOfVariant_ |
-          // Note that 'identical' skips the variant itself, but not other
-          // variants that happen to have equal sets.
-          (identical variant other) or not (is-subset_ variant.required other.declared)
-      if peeled.is-empty:
-        urls := remaining.map: | variant/OneOfVariant_ | variant.url.to-string
-        throw "Discriminator-less oneOf at $(base-type.url) cannot statically distinguish variants $(urls.join ", "). Add a discriminator."
-      ordered.add-all peeled
-      remaining = remaining.filter: | variant/OneOfVariant_ |
-        not (peeled.any: identical it variant)
-    return ordered
-
-  /** The names of all required properties, including the ones from `allOf`. */
-  required-set_ type/SchemaType --seen/Set={} -> Set:
-    result := {}
-    if seen.contains type.url: return result
-    seen.add type.url
-    if type.required: result.add-all type.required.properties
-    if type.ref: result.add-all (required-set_ (run_.schema-type type.ref.target) --seen=seen)
-    if type.all-of:
-      type.all-of.subschemas.do: | sub/Schema |
-        result.add-all (required-set_ (run_.schema-type sub) --seen=seen)
-    return result
-
-  static is-subset_ a/Set b/Set -> bool:
-    a.do: if not b.contains it: return false
-    return true
+      if variant-type and class-manager[variant-url]: variant-types.add variant-type
+    return run_.order-variants_ variant-types --if-undecidable=: | remaining/List |
+      urls := remaining.map: | variant/OneOfVariant_ | variant.url.to-string
+      throw "Discriminator-less oneOf at $(base-type.url) cannot statically distinguish variants $(urls.join ", "). Add a discriminator."
 
   gen-import_ qualified/QualifiedType_ -> toit-gen.Import?:
     uri := qualified.uri
