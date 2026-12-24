@@ -282,7 +282,8 @@ class Parser_:
         while consume-char_ != '>':
           if pos >= str.size: throw "Expected '>'"
       else if kind != ':':
-        throw "Invalid group: $str"
+        // An extension of another language, like the flags in `(?i)`.
+        is-supported = false
     result := parse-alternative --delimiter=')'
     if consume-char_ != ')':
       throw "Expected ')'"
@@ -327,10 +328,14 @@ class Parser_:
       return letter & 0x1f
     if '1' <= c <= '9': return Unsupported str
     if c == 'k' or c == 'p' or c == 'P':
-      // Skip the name of the group or property.
-      end := str.index-of (c == 'k' ? ">" : "}") pos
-      if end == -1: throw "Expected name: $str"
-      pos = end + 1
+      // Skip the name of the group or property. Some languages also allow a
+      // property without braces: `\pL`.
+      if peek-char_ == (c == 'k' ? '<' : '{'):
+        end := str.index-of (c == 'k' ? ">" : "}") pos
+        if end == -1: throw "Expected name: $str"
+        pos = end + 1
+      else:
+        consume-char_
       return Unsupported str
     return map-escaped-char_ c
 

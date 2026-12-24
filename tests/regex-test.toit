@@ -197,12 +197,13 @@ test-non-ascii:
   test "^[à-ü]{2}\$" --matches=["éè"] --fails=["é", "ee"]
 
 test-invalid:
-  ["(a", "[a", "a{", "a{1", "a{b}", "a{,2}", "\\", "\\u12", "\\xg0", "\\u{110000", "(?a)"].do:
+  ["(a", "[a", "a{", "a{1", "a{b}", "a{,2}", "\\", "\\u12", "\\xg0", "\\u{110000", "(?i", "\\p{L"].do:
     expect-throw-any: regex.parse it
 
 test-unsupported:
   // It's not an error to have such a pattern in a schema.
-  ["^\\p{Letter}+\$", "[\\p{L}]", "(?<=a)b", "(?<!a)b", "(a)\\1", "(?<x>a)\\k<x>"].do:
+  ["^\\p{Letter}+\$", "[\\p{L}]", "(?<=a)b", "(?<!a)b", "(a)\\1", "(?<x>a)\\k<x>",
+      "(?i)ab", "(?i:ab)", "(?P<x>ab)", "(?>ab)", "\\pL"].do:
     r := regex.parse it
     expect-throw "Unsupported regular expression: $it": r.match "ab"
 
