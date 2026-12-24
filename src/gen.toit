@@ -27,7 +27,6 @@ class ClassManager:
   int-class/toit-gen.Class ::= toit-gen.Class.core "int"
   num-class/toit-gen.Class ::= toit-gen.Class.core "num"
   string-class/toit-gen.Class ::= toit-gen.Class.core "string"
-  null-class/toit-gen.Class ::= toit-gen.Class.core "Null"
 
   constructor --class-seed/Map?={:}:
     if class-seed:
@@ -46,7 +45,17 @@ class ClassManager:
   The $name is a preferred name; collisions are resolved by toit-gen's
     naming phase.
   */
-  use-class url/UriReference name/string --as-interface/bool=false -> toit-gen.Class:
+  use-class url/UriReference name/string --as-interface/bool=false --is-union/bool=false -> toit-gen.Class:
+    if is-union:
+      existing := classes.get url
+      if existing and existing.kind == toit-gen.Class.INTERFACE: return existing
+      preferred := existing ? existing.preferred-name : name
+      union := toit-gen.Class preferred --kind=toit-gen.Class.INTERFACE
+      // Replace the class that was created for the class-seed, but keep its name.
+      if existing: union.name = existing.name
+      classes[url] = union
+      return union
+
     if classes.contains url:
       return classes[url]
 
@@ -110,11 +119,11 @@ class BaseActionVisitor implements ActionVisitor:
 
 class CollectRefTargetsVisitor extends BaseActionVisitor:
   ref-targets/Set ::= {}  // Of Schema.
-  visited_/Set ::= {}  // Of Schema.
+  visited/Set ::= {}  // Of Schema.
 
   visit schema/Schema -> none:
-    if visited_.contains schema: return
-    visited_.add schema
+    if visited.contains schema: return
+    visited.add schema
     schema.actions.do: | action/Action |
       action.accept this
 
@@ -129,11 +138,11 @@ class CollectRefTargetsVisitor extends BaseActionVisitor:
 
   visit-IfThenElse if-then-else/IfThenElse -> none:
     visit if-then-else.condition-subschema
-    visit if-then-else.then-subschema
-    visit if-then-else.else-subschema
+    if if-then-else.then-subschema: visit if-then-else.then-subschema
+    if if-then-else.else-subschema: visit if-then-else.else-subschema
 
   visit-DependentSchemas dependent-schemas/DependentSchemas -> none:
-    dependent-schemas.subschemas.do: | schema/Schema |
+    dependent-schemas.subschemas.do: | _ schema/Schema |
       visit schema
 
   visit-Properties properties/Properties -> none:
@@ -148,7 +157,7 @@ class CollectRefTargetsVisitor extends BaseActionVisitor:
     if items.prefix-items and not items.prefix-items.is-empty:
       items.prefix-items.do: | schema/Schema |
         visit schema
-    visit items.items
+    if items.items: visit items.items
 
   visit-UnevaluatedProperties unevaluated-properties/UnevaluatedProperties -> none:
     visit unevaluated-properties.subschema
@@ -173,8 +182,11 @@ class NameVisitor extends BaseActionVisitor:
   class-manager/ClassManager
   needs-interface_/Set  // Of UriReference. Schemas to materialise as interfaces.
 
-  constructor .class-manager --needs-interface/Set:
+  unions_/Set  // Of UriReference. Unions are interfaces without implementation.
+
+  constructor .class-manager --needs-interface/Set --unions/Set:
     needs-interface_ = needs-interface
+    unions_ = unions
 
   visit schema/Schema [--if-no-name] -> none:
     // Try to guess the name from the URL.
@@ -204,7 +216,9 @@ class NameVisitor extends BaseActionVisitor:
     url := schema.absolute-location
     old-name := current-class-name
     as-interface := needs-interface_.contains url
-    current-class-name = (class-manager.use-class url name --as-interface=as-interface).preferred-name
+    is-union := unions_.contains url
+    clazz := class-manager.use-class url name --as-interface=as-interface --is-union=is-union
+    current-class-name = clazz.preferred-name
     schema.actions.do: | action/Action |
       action.accept this
     current-class-name = old-name
@@ -215,11 +229,11 @@ class NameVisitor extends BaseActionVisitor:
 
   visit-IfThenElse if-then-else/IfThenElse -> none:
     visit if-then-else.condition-subschema --nested-name=""
-    visit if-then-else.then-subschema --nested-name=""
-    visit if-then-else.else-subschema --nested-name=""
+    if if-then-else.then-subschema: visit if-then-else.then-subschema --nested-name=""
+    if if-then-else.else-subschema: visit if-then-else.else-subschema --nested-name=""
 
   visit-DependentSchemas dependent-schemas/DependentSchemas -> none:
-    dependent-schemas.subschemas.do: | schema/Schema |
+    dependent-schemas.subschemas.do: | _ schema/Schema |
       visit schema --nested-name=""
 
   visit-Properties properties/Properties -> none:
@@ -251,8 +265,11 @@ class SchemaType:
   type/Type? := null
   description-annotation/Annotation? := null
   discriminator/Discriminator? := null
+  // The URLs of unions that are kept as JSON, as their variants can't be distinguished.
+  undecidable-unions_/Set
 
-  constructor .schema:
+  constructor .schema --undecidable-unions/Set={}:
+    undecidable-unions_ = undecidable-unions
     builder := SchemaTypeBuilder_ this
     schema.actions.do: | action/Action |
       action.accept builder
@@ -260,12 +277,70 @@ class SchemaType:
   url -> UriReference:
     return schema.absolute-location
 
-  single-type -> string?:
-    if ref: return (SchemaType ref.target).single-type
-    if not type: return null
-    accepted-types := type.types
-    if accepted-types.size != 1: return null
-    return accepted-types.first
+  type-of_ schema/Schema -> SchemaType:
+    return SchemaType schema --undecidable-unions=undecidable-unions_
+
+  /**
+  The schema that determines the type of this schema, or null if it has its own.
+
+  Schemas can refer to another schema with a `$ref`, with an `allOf` that has only
+    one entry, or with an `anyOf` or `oneOf` whose only other entry is "null".
+
+  The $on-stack set has the URLs of unions that are already being looked at.
+  */
+  alias-target --on-stack/Set={} -> SchemaType?:
+    if ref: return type-of_ ref.target
+    if type or properties: return null
+    if all-of:
+      if all-of.subschemas.size != 1 or any-of or one-of: return null
+      sub := type-of_ all-of.subschemas.first
+      // If the entry has a class, then this schema has its own one, too.
+      return (sub.is-object --on-stack=on-stack) ? null : sub
+    variants := non-null-variants_
+    if variants.size == 1 and allows-null-variant_: return variants.first
+    return null
+
+  /** The schema that is reached by following $alias-target. */
+  resolved -> SchemaType:
+    result := this
+    while alias := result.alias-target: result = alias
+    return result
+
+  /** The variants of an `anyOf` or `oneOf` that aren't "null". */
+  non-null-variants_ -> List:
+    x-of := one-of or any-of
+    if not x-of: return []
+    variants := x-of.subschemas.map: type-of_ it
+    return variants.filter: | variant/SchemaType | not variant.is-null_
+
+  allows-null-variant_ -> bool:
+    x-of := one-of or any-of
+    return x-of != null and (x-of.subschemas.any: (type-of_ it).is-null_)
+
+  is-null_ -> bool:
+    return type != null and type.types == ["null"]
+
+  /**
+  Whether this schema is an `anyOf` or `oneOf` where all variants have their own class.
+
+  Other combinations, for example a choice between strings and integers, can't be
+    represented as a class.
+  */
+  is-union --on-stack/Set={} -> bool:
+    if not one-of and not any-of: return false
+    if undecidable-unions_.contains url: return false
+    // A variant may use the union in its own `allOf`.
+    if on-stack.contains url: return true
+    if alias-target --on-stack=on-stack: return false
+    variants := non-null-variants_
+    if variants.is-empty: return false
+    on-stack.add url
+    result := variants.every: | variant/SchemaType |
+      variant.ref
+          and (variant.is-object --on-stack=on-stack)
+          and not (variant.is-map --on-stack=on-stack)
+    on-stack.remove url
+    return result
 
   /**
   The schema's effective type for code generation purposes.
@@ -276,7 +351,8 @@ class SchemaType:
   Returns null when the schema declares multiple non-null types or no type.
   */
   effective-type -> string?:
-    if ref: return (SchemaType ref.target).effective-type
+    alias := alias-target
+    if alias: return alias.effective-type
     if not type: return null
     non-null := type.types.filter: it != "null"
     if non-null.is-empty:
@@ -285,10 +361,12 @@ class SchemaType:
     return null
 
   /**
-  Whether the schema's `type` keyword permits null.
+  Whether the schema permits null with its `type`, `anyOf` or `oneOf` keyword.
   */
   is-type-nullable -> bool:
-    if ref: return (SchemaType ref.target).is-type-nullable
+    if allows-null-variant_ and (not type or type.types.contains "null"): return true
+    alias := alias-target
+    if alias: return alias.is-type-nullable
     if not type: return false
     return type.types.contains "null"
 
@@ -296,39 +374,42 @@ class SchemaType:
   Whether the schema's `type` keyword is a union of numeric types (and possibly null).
   */
   is-numeric-union -> bool:
-    if ref: return (SchemaType ref.target).is-numeric-union
+    alias := alias-target
+    if alias: return alias.is-numeric-union
     if not type: return false
     non-null := type.types.filter: it != "null"
     if non-null.size < 2: return false
     return non-null.every: it == "integer" or it == "number"
 
-  is-map -> bool:
-    if ref: return (SchemaType ref.target).is-map
-    if not type: return false
-    if not properties: return false
-    if properties.properties: return false
-    return true
+  is-map --on-stack/Set={} -> bool:
+    alias := alias-target --on-stack=on-stack
+    if alias: return alias.is-map --on-stack=on-stack
+    if all-of or (is-union --on-stack=on-stack): return false
+    if properties:
+      if properties.properties: return false
+    else if not type:
+      return false
+    return not type or effective-type == "object"
 
   is-typed-map -> bool:
-    return is-map and properties.additional != null
+    if not is-map or not properties: return false
+    additional := properties.additional
+    return additional != null and additional.json-value is not bool
 
   type class-manager/ClassManager -> QualifiedType_:
-    if ref:
-      on-stack := {}
-      current-type := this
+    on-stack := {url}
+    current-type := this
+    while alias := current-type.alias-target:
+      current-type = alias
+      if on-stack.contains current-type.url:
+        // Circular reference.
+        return QualifiedType_ class-manager.any-class
       on-stack.add current-type.url
-      while current-type.ref:
-        current-ref := current-type.ref
-        current-type = SchemaType current-ref.target
-        if on-stack.contains current-type.url:
-          // Circular reference.
-          return QualifiedType_ class-manager.any-class
-        on-stack.add current-type.url
-      return current-type.type class-manager
+    if not identical current-type this: return current-type.type class-manager
     type-string := effective-type
     if type-string:
       if type-string == "null":
-        return QualifiedType_ class-manager.null-class
+        return QualifiedType_ class-manager.any-class
       if type-string == "boolean":
         return QualifiedType_ class-manager.bool-class
       if type-string == "object":
@@ -344,8 +425,8 @@ class SchemaType:
         return QualifiedType_ class-manager.int-class
     if is-numeric-union:
       return QualifiedType_ class-manager.num-class
-    if one-of or all-of or any-of or properties:
-      return QualifiedType_ class-manager[url] --uri=url
+    if is-map: return QualifiedType_ class-manager.map-class
+    if is-object: return QualifiedType_ class-manager[url] --uri=url
     return QualifiedType_ class-manager.any-class
 
   is-primitive -> bool:
@@ -357,21 +438,36 @@ class SchemaType:
         type-string == "string" or
         type-string == "integer"
 
-  is-object -> bool:
-    type-string := effective-type
-    if not type-string: return false
-    return type-string == "object"
+  /** Whether the schema is represented by a generated class or by a map. */
+  is-object --on-stack/Set={} -> bool:
+    alias := alias-target --on-stack=on-stack
+    if alias: return alias.is-object --on-stack=on-stack
+    if type: return effective-type == "object"
+    if properties or (is-union --on-stack=on-stack): return true
+    if not all-of or on-stack.contains url: return false
+    // Something like a string with an additional 'maxLength' isn't an object.
+    on-stack.add url
+    result := all-of.subschemas.any: (type-of_ it).is-object --on-stack=on-stack
+    on-stack.remove url
+    return result
 
   convert-from-json expr/toit-gen.Expression --nullable/bool=false -> toit-gen.Expression
       --class-manager/ClassManager
       [--gen-ref]
   :
+    alias := alias-target
+    if alias:
+      return alias.convert-from-json expr
+          --nullable=nullable
+          --class-manager=class-manager
+          --gen-ref=gen-ref
     if effective-type == "array" and items and items.items:
-      element-type := SchemaType items.items
+      element-type := type-of_ items.items
       if not element-type.is-primitive:
         it-def := toit-gen.VarDefinition.it
         it-ref := toit-gen.Ref it-def
         element-conversion := element-type.convert-from-json it-ref
+            --nullable=element-type.is-type-nullable
             --class-manager=class-manager
             --gen-ref=gen-ref
         block := toit-gen.Block --parameters=[it-def]
@@ -379,10 +475,11 @@ class SchemaType:
         return wrap-null-safe_ expr (toit-gen.Call expr "map" --arguments=[block]) --nullable=nullable
     if not is-object: return expr
     if is-typed-map:
-      value-type := SchemaType properties.additional
+      value-type := type-of_ properties.additional
       value-def := toit-gen.VarDefinition.parameter "v"
       value-ref := toit-gen.Ref value-def
       element-conversion := value-type.convert-from-json value-ref
+          --nullable=value-type.is-type-nullable
           --class-manager=class-manager
           --gen-ref=gen-ref
       block := toit-gen.Block --parameters=[toit-gen.VarDefinition.ignored, value-def]
@@ -406,23 +503,25 @@ class SchemaType:
     $expr is null.
   */
   convert-to-json expr/toit-gen.Expression --nullable/bool=false -> toit-gen.Expression:
+    alias := alias-target
+    if alias: return alias.convert-to-json expr --nullable=nullable
     if effective-type == "array" and items and items.items:
-      element-type := SchemaType items.items
+      element-type := type-of_ items.items
       if not element-type.is-primitive:
         it-def := toit-gen.VarDefinition.it
         it-ref := toit-gen.Ref it-def
         element-conversion := element-type.convert-to-json it-ref
+            --nullable=element-type.is-type-nullable
         block := toit-gen.Block --parameters=[it-def]
             toit-gen.Statement element-conversion
         return wrap-null-safe_ expr (toit-gen.Call expr "map" --arguments=[block]) --nullable=nullable
-    if ref:
-      return (SchemaType ref.target).convert-to-json expr --nullable=nullable
     if not is-object: return expr
     if is-typed-map:
-      value-type := SchemaType properties.additional
+      value-type := type-of_ properties.additional
       value-def := toit-gen.VarDefinition.parameter "v"
       value-ref := toit-gen.Ref value-def
       element-conversion := value-type.convert-to-json value-ref
+          --nullable=value-type.is-type-nullable
       block := toit-gen.Block --parameters=[toit-gen.VarDefinition.ignored, value-def]
           toit-gen.Statement element-conversion
       return wrap-null-safe_ expr (toit-gen.Call expr "map" --arguments=[block]) --nullable=nullable
@@ -555,12 +654,14 @@ class Generator_:
   // Schemas that appear as $ref-target in some allOf list. These get a public
   // interface plus a private impl class.
   needs-interface_/Set ::= {}  // Of UriReference.
-  // Maps oneOf variant schema URLs to their parent oneOf schema URL.
-  one-of-parent_/Map ::= {:}  // From UriReference to UriReference.
+  // Maps oneOf variant schema URLs to the URLs of all oneOf schemas they are in.
+  one-of-parents_/Map ::= {:}  // From UriReference to Set of UriReference.
   // Maps oneOf schema URLs to their discriminator property name.
   one-of-discriminator_/Map ::= {:}  // From UriReference to string.
   // Maps oneOf schema URLs to discriminator value → variant URL.
   one-of-mapping_/Map ::= {:}  // From UriReference to Map<string, UriReference>.
+  // The URLs of unions that are kept as JSON.
+  undecidable-unions_/Set ::= {}  // Of UriReference.
   // Maps schema URLs to Schema objects (populated during run).
   schema-by-url_/Map ::= {:}  // From UriReference to Schema.
   // Per-library generation state, keyed by toit-gen.Library identity.
@@ -580,7 +681,7 @@ class Generator_:
   */
   schema-type schema/Schema -> SchemaType:
     return schema-types_.get schema.absolute-location --init=:
-      SchemaType schema
+      SchemaType schema --undecidable-unions=undecidable-unions_
 
   /**
   Returns a $Models facade over the classes this run generated.
@@ -603,14 +704,12 @@ class Generator_:
       return result
     done.add type.url
 
-    if type.ref:
-      gen-type (schema-type type.ref.target)
+    alias := type.alias-target
+    if alias:
+      gen-type (schema-type alias.schema)
       return result
 
-    if type.type and type.type.types != ["object"]:
-      return result
-
-    if type.is-map:
+    if not type.is-object or type.is-map:
       return result
 
     library-gen := library-gen-for-url_ type.url
@@ -648,9 +747,28 @@ class Generator_:
         type.all-of.subschemas.do: | sub/Schema |
           sub-type := schema-type sub
           if sub-type.ref:
-            needs-interface_.add sub-type.ref.target.absolute-location
+            parent := sub-type.resolved
+            // A parent without its own class doesn't get an interface either.
+            if parent.is-object and not parent.is-map: needs-interface_.add parent.url
 
-    name-visitor := NameVisitor class-manager --needs-interface=needs-interface_
+    // Unions don't need to be referenced: they can also be used directly as the
+    // schema of a property, of list elements, or of map values.
+    unions := ref-visitor.visited.filter: | schema/Schema | (schema-type schema).is-union
+    // If the variants of a union without a name can't be distinguished, keep its
+    // values as JSON. For the other ones $LibraryGen.gen-one-of-base_ throws.
+    unions = unions.filter: | schema/Schema |
+      type := schema-type schema
+      is-decidable := type.discriminator
+          or ref-visitor.ref-targets.contains schema
+          or (order-variants_ (type.non-null-variants_.map: it.resolved) --if-undecidable=: null) != null
+      if not is-decidable: undecidable-unions_.add type.url
+      is-decidable
+    union-urls := {}
+    unions.do: | schema/Schema | union-urls.add schema.absolute-location
+
+    name-visitor := NameVisitor class-manager
+        --needs-interface=needs-interface_
+        --unions=union-urls
     reffed.do: | schema/Schema |
       name-visitor.visit schema --if-no-name=: "Root"
 
@@ -659,49 +777,116 @@ class Generator_:
     // each schema. Differences arise when a schema has a '$ref', or
     // if a schema represents a primitive type.
 
-    // Analyze schemas for oneOf/anyOf patterns.
-    reffed.do: | schema/Schema |
+    // Track oneOf/anyOf: map variants to their parents.
+    // anyOf is treated identically to oneOf for code generation.
+    unions.do: | schema/Schema |
       type := schema-type schema
-      // Track oneOf/anyOf: map variants to parent.
-      // anyOf is treated identically to oneOf for code generation.
-      x-of := type.one-of or type.any-of
-      if x-of:
-        parent-url := schema.absolute-location
-        if type.discriminator:
-          disc-prop := type.discriminator.property
-          one-of-discriminator_[parent-url] = disc-prop
-          mapping := {:}
-          if type.discriminator.resolved-mapping:
-            type.discriminator.resolved-mapping.do: | value/string target/Schema |
-              mapping[value] = target.absolute-location
-              one-of-parent_[target.absolute-location] = parent-url
-          else:
-            // No explicit mapping — derive from variant schema names.
-            x-of.subschemas.do: | sub/Schema |
-              sub-type := schema-type sub
-              if sub-type.ref:
-                target-url := sub-type.ref.target.absolute-location
-                target-class := class-manager[target-url]
-                if target-class:
-                  mapping[target-class.preferred-name] = target-url
-                  one-of-parent_[target-url] = parent-url
-          one-of-mapping_[parent-url] = mapping
-        else:
-          // No discriminator — register variants for heuristic dispatch.
-          mapping := {:}
-          x-of.subschemas.do: | sub/Schema |
-            sub-type := schema-type sub
-            if sub-type.ref:
-              target-url := sub-type.ref.target.absolute-location
-              target-class := class-manager[target-url]
-              if target-class:
-                mapping[target-class.preferred-name] = target-url
-                one-of-parent_[target-url] = parent-url
-          one-of-mapping_[parent-url] = mapping
+      parent-url := schema.absolute-location
+      mapping := {:}
+      add-variant := : | value/string variant/SchemaType |
+        target-url := variant.resolved.url
+        mapping[value] = target-url
+        (one-of-parents_.get target-url --init=: {}).add parent-url
+      if type.discriminator:
+        one-of-discriminator_[parent-url] = type.discriminator.property
+      if type.discriminator and type.discriminator.resolved-mapping:
+        type.discriminator.resolved-mapping.do: | value/string target/Schema |
+          add-variant.call value (schema-type target)
+      else:
+        // Without discriminator the values are only used as keys. The names of
+        // the classes aren't unique: '#/$defs/a/$defs/item' and
+        // '#/$defs/b/$defs/item' have the same one.
+        type.non-null-variants_.do: | variant/SchemaType |
+          add-variant.call variant.ref.target.absolute-location.to-string variant
+      one-of-mapping_[parent-url] = mapping
 
     reffed.do: | schema/Schema |
       type := schema-type schema
       gen-type type
+
+  /**
+  Orders the variants of a discriminator-less oneOf for heuristic dispatch.
+
+  Dispatch tests the variants in the returned order; a variant matches when
+    the input contains all of the variant's required properties.
+
+  Variants are peeled off in rounds: a variant is peeled when no other
+    remaining variant declares a superset of its required properties — an
+    input belonging to a variant that is checked later can then never
+    contain all of the peeled variant's required properties. Since peeling
+    repeats on the remaining variants, a variant only needs to be
+    distinguishable from the variants checked after it. In particular a
+    variant whose required set is a strict subset of another's is simply
+    checked after the other one.
+
+  Calls $if-undecidable when a round cannot peel any variant: the remaining
+    variants are not statically distinguishable (e.g. two variants with the
+    same required properties).
+
+  The $variant-types are of type $SchemaType. Returns a list of $OneOfVariant_
+    in dispatch order.
+  */
+  order-variants_ variant-types/List [--if-undecidable] -> List?:
+    variants := variant-types.map: | variant-type/SchemaType |
+      required := required-set_ variant-type
+      declared := {}
+      declared.add-all required
+      collect-property-names-recursive_ variant-type --result=declared --seen={}
+      OneOfVariant_ variant-type.url --required=required --declared=declared
+
+    ordered := []
+    remaining := variants
+    while not remaining.is-empty:
+      peeled := remaining.filter: | variant/OneOfVariant_ |
+        remaining.every: | other/OneOfVariant_ |
+          // Note that 'identical' skips the variant itself, but not other
+          // variants that happen to have equal sets.
+          (identical variant other) or not (is-subset_ variant.required other.declared)
+      if peeled.is-empty: return if-undecidable.call remaining
+      ordered.add-all peeled
+      remaining = remaining.filter: | variant/OneOfVariant_ |
+        not (peeled.any: identical it variant)
+    return ordered
+
+  /**
+  Walks $type's allOf chain transitively and adds every property name it
+    encounters to $result. Used to compute the set of members an interface
+    inherits via `extends` (so the interface body can skip redeclaring them).
+
+  The $seen set guards against cyclic \$ref chains: schemas whose URL is
+    already in $seen are skipped.
+  */
+  collect-property-names-recursive_ type/SchemaType --result/Set --seen/Set -> none:
+    if seen.contains type.url: return
+    seen.add type.url
+    if type.properties and type.properties.properties:
+      type.properties.properties.do: | name/string _ |
+        result.add name
+    if not type.all-of: return
+    type.all-of.subschemas.do: | sub/Schema |
+      sub-type := schema-type sub
+      if sub-type.ref:
+        collect-property-names-recursive_ (schema-type sub-type.resolved.schema)
+            --result=result
+            --seen=seen
+      else if sub-type.properties:
+        collect-property-names-recursive_ sub-type --result=result --seen=seen
+
+  /** The names of all required properties, including the ones from `allOf`. */
+  required-set_ type/SchemaType --seen/Set={} -> Set:
+    result := {}
+    if seen.contains type.url: return result
+    seen.add type.url
+    if type.required: result.add-all type.required.properties
+    if type.ref: result.add-all (required-set_ (schema-type type.ref.target) --seen=seen)
+    if type.all-of:
+      type.all-of.subschemas.do: | sub/Schema |
+        result.add-all (required-set_ (schema-type sub) --seen=seen)
+    return result
+
+  static is-subset_ a/Set b/Set -> bool:
+    a.do: if not b.contains it: return false
+    return true
 
   library-gen-for-url_ uri/UriReference -> LibraryGen:
     library/toit-gen.Library := library-for-uri_.call uri
@@ -729,13 +914,12 @@ A oneOf variant prepared for heuristic (discriminator-less) dispatch.
 */
 class OneOfVariant_:
   url/UriReference
-  clazz/toit-gen.Class
   // The property names the variant requires.
   required/Set
   // All property names the variant declares (required and optional).
   declared/Set
 
-  constructor .url .clazz --.required --.declared:
+  constructor .url --.required --.declared:
 
 class LibraryGen:
   library/toit-gen.Library
@@ -861,16 +1045,6 @@ class LibraryGen:
     if type.description-annotation:
       public-clazz.toitdoc = [type.description-annotation.value]
 
-    // OneOf variants extend the abstract oneOf base — keep that single
-    // super-class line. Note: oneOf bases never appear as allOf parents in
-    // practice (they're abstract), so this doesn't conflict with the
-    // interface-based allOf design.
-    one-of-parent-url := run_.one-of-parent_.get type.url
-    if one-of-parent-url:
-      parent-class := class-manager[one-of-parent-url]
-      if parent-class:
-        impl-clazz.super-class = toit-gen.Ref parent-class
-
     // Collect direct allOf $ref parents in declaration order. The first one
     // becomes the `extends` parent for the public interface (its members
     // propagate without redeclaration); the rest go in `implements` (those
@@ -881,13 +1055,18 @@ class LibraryGen:
       type.all-of.subschemas.do: | sub/Schema |
         sub-type := run_.schema-type sub
         if not sub-type.ref: continue.do
-        ref-target := sub-type.ref.target
-        ref-target-type := run_.schema-type ref-target
+        ref-target-type := run_.schema-type sub-type.resolved.schema
         run_.gen-type ref-target-type
-        parent-itf := class-manager[ref-target.absolute-location]
+        parent-itf := class-manager[ref-target-type.url]
         if parent-itf and parent-itf.kind == toit-gen.Class.INTERFACE:
           direct-parent-interfaces.add parent-itf
           if not first-parent-type: first-parent-type = ref-target-type
+
+    run_.one-of-parents_.get type.url --if-present=: | parent-urls/Set |
+      parent-urls.do: | parent-url/UriReference |
+        parent-itf := class-manager[parent-url]
+        if not direct-parent-interfaces.contains parent-itf:
+          public-clazz.interfaces.add (toit-gen.Ref parent-itf)
 
     if is-interface:
       // First parent → extends (single-inheritance, members propagate).
@@ -928,13 +1107,9 @@ class LibraryGen:
           model-parameters.add (toit-gen.VarDefinition.field-parameter prop.presence-field
               --is-named=true
               --initial=null)
-      model-constructor-body := toit-gen.Sequence
-      if one-of-parent-url:
-        model-constructor-body.add
-            toit-gen.Statement (toit-gen.Call toit-gen.Super "from-sub_")
       model-constructor := toit-gen.Function.constr
           --parameters=model-parameters
-          model-constructor-body
+          toit-gen.Sequence
       impl-clazz.members.add model-constructor
 
     // Generate from-json constructor on the impl class.
@@ -942,11 +1117,6 @@ class LibraryGen:
         --type=toit-gen.ImportedRef core-import class-manager.map-class
     constructor-body := toit-gen.Sequence
     gen-constructor-body_ property-fields --data-arg=data-arg --body=constructor-body
-    if one-of-parent-url:
-      // Final fields must be initialized in the static part of the constructor,
-      // before the explicit super-constructor call.
-      constructor-body.add
-          toit-gen.Statement (toit-gen.Call toit-gen.Super "from-sub_")
     constr := toit-gen.Function.constr --name="from-json" --parameters=[data-arg] constructor-body
     impl-clazz.members.add constr
 
@@ -976,6 +1146,8 @@ class LibraryGen:
         --parameters=[]
         --return-type=to-json-map-ref
         to-json-body
+    // Properties can't have this name.
+    to-json-method.name = to-json-method.preferred-name
     impl-clazz.members.add to-json-method
 
     if is-interface:
@@ -984,7 +1156,7 @@ class LibraryGen:
       // and own/inline must be declared.
       inherited-via-extends/Set := {}
       if first-parent-type:
-        collect-property-names-recursive_ first-parent-type
+        run_.collect-property-names-recursive_ first-parent-type
             --result=inherited-via-extends
             --seen={}
       gen-interface-members_ public-clazz
@@ -1020,7 +1192,7 @@ class LibraryGen:
     type.all-of.subschemas.do: | sub/Schema |
       sub-type := run_.schema-type sub
       if sub-type.ref:
-        ref-target-type := run_.schema-type sub-type.ref.target
+        ref-target-type := run_.schema-type sub-type.resolved.schema
         collect-fields-recursive_ ref-target-type
             --target=target
             --declared=declared
@@ -1032,30 +1204,6 @@ class LibraryGen:
             --declared=declared
             --property-fields=property-fields
             --seen=seen
-
-  /**
-  Walks $type's allOf chain transitively and adds every property name it
-    encounters to $result. Used to compute the set of members an interface
-    inherits via `extends` (so the interface body can skip redeclaring them).
-
-  The $seen set guards against cyclic \$ref chains: schemas whose URL is
-    already in $seen are skipped.
-  */
-  collect-property-names-recursive_ type/SchemaType --result/Set --seen/Set -> none:
-    if seen.contains type.url: return
-    seen.add type.url
-    if type.properties and type.properties.properties:
-      type.properties.properties.do: | name/string _ |
-        result.add name
-    if not type.all-of: return
-    type.all-of.subschemas.do: | sub/Schema |
-      sub-type := run_.schema-type sub
-      if sub-type.ref:
-        collect-property-names-recursive_ (run_.schema-type sub-type.ref.target)
-            --result=result
-            --seen=seen
-      else if sub-type.properties:
-        collect-property-names-recursive_ sub-type --result=result --seen=seen
 
   /**
   Populates an interface declaration with abstract getter signatures (one per
@@ -1087,6 +1235,7 @@ class LibraryGen:
             --is-abstract
             null
         itf.members.add presence-getter
+    itf.members.add gen-abstract-to-json_
     // Factory: constructor.from-json data/Map -> Itf  (return Impl_.from-json data)
     data-arg := toit-gen.VarDefinition.parameter "data"
         --type=toit-gen.ImportedRef core-import class-manager.map-class
@@ -1096,8 +1245,18 @@ class LibraryGen:
     factory := toit-gen.Function.constr --name="from-json" --parameters=[data-arg] factory-body
     itf.members.add factory
 
+  gen-abstract-to-json_ -> toit-gen.Function:
+    result := toit-gen.Function "to-json"
+        --parameters=[]
+        --return-type=(toit-gen.ImportedRef core-import class-manager.map-class)
+        --is-abstract
+    result.name = result.preferred-name
+    return result
+
   /**
-  Generates an abstract base class for a oneOf schema with discriminator.
+  Generates an interface for a oneOf schema.
+
+  It is an interface, since a variant can be part of several oneOf schemas.
 
   Creates a factory `constructor.from-json` that dispatches to the
     appropriate variant based on the discriminator property value.
@@ -1105,21 +1264,16 @@ class LibraryGen:
   gen-one-of-base_ type/SchemaType -> none:
     qualified-clazz := type.type class-manager
     clazz := qualified-clazz.clazz
-    clazz.is-abstract = true
     if type.description-annotation:
       clazz.toitdoc = [type.description-annotation.value]
 
-    // Private constructor for subclasses.
-    from-sub := toit-gen.Function.constr --name="from-sub_" --parameters=[]
-    clazz.members.add from-sub
+    // A oneOf schema can be a variant of another one.
+    run_.one-of-parents_.get type.url --if-present=: | parent-urls/Set |
+      parent-urls.do: | parent-url/UriReference |
+        if parent-url != type.url:
+          clazz.interfaces.add (toit-gen.Ref class-manager[parent-url])
 
-    // Abstract to-json method.
-    to-json-map-ref := toit-gen.ImportedRef core-import class-manager.map-class
-    abstract-to-json := toit-gen.Function "to-json"
-        --parameters=[]
-        --return-type=to-json-map-ref
-        --is-abstract
-    clazz.members.add abstract-to-json
+    clazz.members.add gen-abstract-to-json_
 
     // Factory constructor.from-json that dispatches to variants.
     disc-prop := run_.one-of-discriminator_.get type.url
@@ -1156,7 +1310,7 @@ class LibraryGen:
       // cases at runtime.
       ordered := order-variants-for-dispatch_ type mapping
       ordered.do: | variant/OneOfVariant_ |
-        from-json-call := toit-gen.Call (toit-gen.Ref variant.clazz) "from-json"
+        from-json-call := toit-gen.Call (toit-gen.Ref class-manager[variant.url]) "from-json"
             --arguments=[toit-gen.Ref data-arg]
         condition/toit-gen.Expression? := null
         variant.required.do: | prop-name/string |
@@ -1188,66 +1342,19 @@ class LibraryGen:
     return run_.schema-type schema
 
   /**
-  Orders the variants of a discriminator-less oneOf for heuristic dispatch.
+  Finds the dispatch order for the variants of the discriminator-less $base-type.
 
-  Dispatch tests the variants in the returned order; a variant matches when
-    the input contains all of the variant's required properties.
-
-  Variants are peeled off in rounds: a variant is peeled when no other
-    remaining variant declares a superset of its required properties — an
-    input belonging to a variant that is checked later can then never
-    contain all of the peeled variant's required properties. Since peeling
-    repeats on the remaining variants, a variant only needs to be
-    distinguishable from the variants checked after it. In particular a
-    variant whose required set is a strict subset of another's is simply
-    checked after the other one.
-
-  Throws at codegen when a round cannot peel any variant: the remaining
-    variants are not statically distinguishable (e.g. two variants with the
-    same required properties). This is user-fixable: add a discriminator on
-    $base-type.
-
-  Returns a list of $OneOfVariant_ in dispatch order.
+  Throws if the variants aren't statically distinguishable. This is
+    user-fixable: add a discriminator on $base-type.
   */
   order-variants-for-dispatch_ base-type/SchemaType mapping/Map -> List:
-    variants := []
+    variant-types := []
     mapping.do: | _/string variant-url/UriReference |
-      clazz := class-manager[variant-url]
       variant-type := find-variant-type_ variant-url
-      if not clazz or not variant-type: continue.do
-      required := required-set_ variant-type
-      declared := {}
-      declared.add-all required
-      if variant-type.properties and variant-type.properties.properties:
-        variant-type.properties.properties.do: | name/string _ |
-          declared.add name
-      variants.add (OneOfVariant_ variant-url clazz --required=required --declared=declared)
-
-    ordered := []
-    remaining := variants
-    while not remaining.is-empty:
-      peeled := remaining.filter: | variant/OneOfVariant_ |
-        remaining.every: | other/OneOfVariant_ |
-          // Note that 'identical' skips the variant itself, but not other
-          // variants that happen to have equal sets.
-          (identical variant other) or not (is-subset_ variant.required other.declared)
-      if peeled.is-empty:
-        urls := remaining.map: | variant/OneOfVariant_ | variant.url.to-string
-        throw "Discriminator-less oneOf at $(base-type.url) cannot statically distinguish variants $(urls.join ", "). Add a discriminator."
-      ordered.add-all peeled
-      remaining = remaining.filter: | variant/OneOfVariant_ |
-        not (peeled.any: identical it variant)
-    return ordered
-
-  static required-set_ type/SchemaType -> Set:
-    if not type.required: return {}
-    result := {}
-    type.required.properties.do: result.add it
-    return result
-
-  static is-subset_ a/Set b/Set -> bool:
-    a.do: if not b.contains it: return false
-    return true
+      if variant-type and class-manager[variant-url]: variant-types.add variant-type
+    return run_.order-variants_ variant-types --if-undecidable=: | remaining/List |
+      urls := remaining.map: | variant/OneOfVariant_ | variant.url.to-string
+      throw "Discriminator-less oneOf at $(base-type.url) cannot statically distinguish variants $(urls.join ", "). Add a discriminator."
 
   gen-import_ qualified/QualifiedType_ -> toit-gen.Import?:
     uri := qualified.uri
