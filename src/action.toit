@@ -708,7 +708,7 @@ structural-equals_ a/any b/any -> bool:
     b-map := b as Map
     if a-map.size != b-map.size: return false
     a-map.do: | key/string a-value/any |
-      b-value := b-map.get key
+      b-value := b-map.get key --if-absent=: return false
       if not structural-equals_ a-value b-value: return false
     return true
 
@@ -755,6 +755,51 @@ class Const extends SimpleAssertion:
   stringify -> string:
     return "Const: $value"
 
+/**
+Whether $a is a multiple of $b.
+
+Uses the decimal representation of floating-point numbers, as they are written
+  in JSON. The number 19.99 is a multiple of 0.01, although the closest
+  floating-point numbers aren't multiples of each other.
+*/
+is-multiple-of_ a/num b/num -> bool:
+  if a is int and b is int: return a % b == 0
+  a-decimal := to-decimal_ a
+  b-decimal := to-decimal_ b
+  a-digits/int := a-decimal[0]
+  b-digits/int := b-decimal[0]
+  if b-digits.abs > int.MAX / 10: return a % b == 0.0
+  exponent/int := a-decimal[1] - b-decimal[1]
+  while exponent < 0 and a-digits != 0:
+    if a-digits % 10 != 0: return false
+    a-digits /= 10
+    exponent++
+  remainder := a-digits % b-digits
+  while exponent > 0 and remainder != 0:
+    remainder = remainder * 10 % b-digits
+    exponent--
+  return remainder == 0
+
+/** Returns two integers, digits and exponent, so that $n is digits * 10^exponent. */
+to-decimal_ n/num -> List:
+  if n is int: return [n, 0]
+  if n == 0.0: return [0, 0]
+  str := n.stringify
+  exponent := 0
+  e-index := str.index-of "e"
+  if e-index != -1:
+    exponent = int.parse (str[e-index + 1..].trim --left "+")
+    str = str[..e-index]
+  dot-index := str.index-of "."
+  if dot-index != -1:
+    exponent -= str.size - dot-index - 1
+    str = str[..dot-index] + str[dot-index + 1..]
+  // Without the trailing zeros there are at most 17 digits.
+  while str.ends-with "0":
+    str = str[..str.size - 1]
+    exponent++
+  return [int.parse str, exponent]
+
 class NumComparison extends SimpleNumAssertion:
   static MULTIPLE-OF ::= 0
   static MAXIMUM ::= 1
@@ -769,7 +814,7 @@ class NumComparison extends SimpleNumAssertion:
 
   validate o/num [fail] -> none:
     if kind == MULTIPLE-OF:
-      if o % n != 0.0:
+      if not is-multiple-of_ o n:
         fail.call "multipleOf" "Value $o not a multiple of $n"
     else if kind == MAXIMUM:
       if o > n:
@@ -1144,7 +1189,7 @@ class UnevaluatedItems extends AnnotationsApplicator:
             if prefix-count >= list.size:
               // Was applied to all items.
               return result
-            first-unevaluated = prefix-count
+            first-unevaluated = max first-unevaluated prefix-count
           else if annotation.keyword == "contains":
 
     sublocation := location["unevaluatedItems", subschema]
@@ -1250,7 +1295,7 @@ class Discriminator extends Applicator:
   mapping/Map?  // From string to UriReference.
   resolved-mapping/Map? := null  // From string to Schema.
   kind/int := -1  // An X-Of kind.
-  all-of-hierarchy-parents/Map? := null
+  all-of-hierarchy-parents/Map? := null  // From UriReference to a list of UriReference.
 
   constructor .property .mapping:
 
@@ -1286,19 +1331,21 @@ class Discriminator extends Applicator:
     result.merge subresult
 
     if required-hierarchy-schema:
-      required-url := required-hierarchy-schema.absolute-location
       // Check that the required-hierarchy-schema is a parent of the target-schema.
-      current/UriReference? := target-schema.absolute-location
-      while current != required-url:
-        current = (all-of-hierarchy-parents.get current)
-        if not current:
-          result.fail "discriminator" "Discriminator value '$discriminator-value' not expected class"
-          return result
+      if not is-in-hierarchy_ target-schema.absolute-location required-hierarchy-schema.absolute-location:
+        result.fail "discriminator" "Discriminator value '$discriminator-value' not expected class"
+        return result
 
     if kind == X-Of.ONE-OF and not subresult.is-valid:
       result.fail "discrimator" "Discriminator with 'oneOf' kind failed."
       return result
     return result
+
+  /** Whether $url is the same as $parent-url, or has it as transitive 'allOf' parent. */
+  is-in-hierarchy_ url/UriReference parent-url/UriReference -> bool:
+    if url == parent-url: return true
+    parents := all-of-hierarchy-parents.get url --if-absent=: return false
+    return parents.any: is-in-hierarchy_ it parent-url
 
   accept visitor/ActionVisitor -> any:
     return visitor.visit-Discriminator this
