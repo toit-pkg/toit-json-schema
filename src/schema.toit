@@ -261,7 +261,9 @@ class SchemaResource_:
     id = id.trim --right "#"
     new-uri := UriReference.parse id
     if not new-uri.is-absolute:
-      new-uri = new-uri.resolve --base=parent.schema-resource.uri
+      base/UriReference? := parent ? parent.schema-resource.uri : base-uri
+      // Without a base, the ID stays relative.
+      if base: new-uri = new-uri.resolve --base=base
     new-uri = new-uri.normalize
     this.uri = new-uri
 
