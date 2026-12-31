@@ -27,7 +27,8 @@ class Result:
   constructor.private_ .schema-result_:
 
   annotations-for instance-pointer/JsonPointer -> List:
-    return schema-result_.annotations.get instance-pointer --if-absent=: []
+    if not schema-result_.annotations: return []
+    return schema-result_.annotations.get instance-pointer.to-string --if-absent=: []
 
   /** Whether the validation was successful. */
   is-valid -> bool:
