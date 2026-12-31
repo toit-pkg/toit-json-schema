@@ -327,23 +327,20 @@ test-oneof-discriminator:
     ],
   }
   code := result["test.toit"]
-  // Should generate abstract base class.
-  expect (code.contains "abstract class Root")
-      --message="Expected abstract oneOf base class"
+  // Should generate an interface.
+  expect (code.contains "interface Root")
+      --message="Expected oneOf interface"
   // Should have a factory constructor.from-json.
   expect (code.contains "constructor.from-json")
-      --message="Expected factory from-json on base class"
+      --message="Expected factory from-json on the interface"
   // Should have discriminator dispatch.
   expect (code.contains "petType")
       --message="Expected discriminator property in factory"
-  // Subclasses should extend the base.
-  expect (code.contains "class Dog extends Root")
-      --message="Expected Dog to extend the oneOf base class"
-  expect (code.contains "class Cat extends Root")
-      --message="Expected Cat to extend the oneOf base class"
-  // Subclasses should call super.from-sub_.
-  expect (code.contains "super.from-sub_")
-      --message="Expected variant to call super.from-sub_"
+  // The variants should implement the interface.
+  expect (code.contains "class Dog implements Root")
+      --message="Expected Dog to implement the oneOf interface"
+  expect (code.contains "class Cat implements Root")
+      --message="Expected Cat to implement the oneOf interface"
 
 test-oneof-no-discriminator:
   // Tests oneOf without discriminator → heuristic field-based dispatch.
@@ -372,17 +369,17 @@ test-oneof-no-discriminator:
     ],
   }
   code := result["test.toit"]
-  // Should generate abstract base class.
-  expect (code.contains "abstract class Root")
-      --message="Expected abstract oneOf base class"
+  // Should generate an interface.
+  expect (code.contains "interface Root")
+      --message="Expected oneOf interface"
   // Should use .contains for heuristic dispatch.
   expect (code.contains ".contains")
       --message="Expected field-based heuristic dispatch"
-  // Subclasses should extend the base.
-  expect (code.contains "class Circle extends Root")
-      --message="Expected Circle to extend Root"
-  expect (code.contains "class Rectangle extends Root")
-      --message="Expected Rectangle to extend Root"
+  // The variants should implement the interface.
+  expect (code.contains "class Circle implements Root")
+      --message="Expected Circle to implement Root"
+  expect (code.contains "class Rectangle implements Root")
+      --message="Expected Rectangle to implement Root"
 
 test-anyof:
   // Tests that anyOf is treated identically to oneOf.
@@ -406,13 +403,13 @@ test-anyof:
     ],
   }
   code := result["test.toit"]
-  // Should generate abstract base class, same as oneOf.
-  expect (code.contains "abstract class Root")
-      --message="Expected abstract anyOf base class"
-  expect (code.contains "class A extends Root")
-      --message="Expected A to extend Root"
-  expect (code.contains "class B extends Root")
-      --message="Expected B to extend Root"
+  // Should generate an interface, same as oneOf.
+  expect (code.contains "interface Root")
+      --message="Expected anyOf interface"
+  expect (code.contains "class A implements Root")
+      --message="Expected A to implement Root"
+  expect (code.contains "class B implements Root")
+      --message="Expected B to implement Root"
 
 test-oneof-with-allof-variants:
   // Tests oneOf where variants use allOf (common OpenAPI pattern).
@@ -447,14 +444,14 @@ test-oneof-with-allof-variants:
     ],
   }
   code := result["test.toit"]
-  // Should generate abstract oneOf base with factory.
-  expect (code.contains "abstract class Root")
-      --message="Expected abstract oneOf base class"
+  // Should generate a oneOf interface with factory.
+  expect (code.contains "interface Root")
+      --message="Expected oneOf interface"
   expect (code.contains "constructor.from-json data")
-      --message="Expected factory on base class"
-  // Dog and Cat extend Root (oneOf variant) and implements Pet (allOf parent).
-  expect (code.contains "class Dog extends Root implements Pet")
-      --message="Expected Dog to extend Root and implement Pet"
+      --message="Expected factory on the interface"
+  // Dog and Cat implement Root (oneOf variant) and Pet (allOf parent).
+  expect (code.contains "class Dog implements Root Pet")
+      --message="Expected Dog to implement Root and Pet"
   // No mixins generated.
   expect (not code.contains "mixin ")
       --message="Did not expect any mixin in generated code"
