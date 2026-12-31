@@ -4,6 +4,16 @@
 
 /**
 A simple regular expression engine.
+
+Supports the regular expressions of ECMA-262 (in unicode mode), with the
+  exception of back references, look-behinds and unicode properties
+  (`\p{...}`). Matching a pattern with one of these constructs throws.
+
+There are no captures, so it is enough to know at which positions a token can
+  end. Instead of backtracking, every token maps the set of all possible start
+  positions to the set of all possible end positions. This way, the time doesn't
+  grow exponentially, and the depth of the stack doesn't depend on the length of
+  the string.
 */
 
 class Regex:
@@ -12,153 +22,187 @@ class Regex:
   constructor .token:
 
   match str/string -> bool:
-    for i := 0; i <= str.size; i++:
-      if (token.match str i: true):
-        return true
-    return false
-
-skip-char_ str/string pos/int -> int:
-  pos++
-  while pos < str.size and str[pos] == null: pos++
-  return pos
+    // The expression isn't anchored.
+    starts := {}
+    (str.size + 1).repeat:
+      // Skip the positions inside of multi-byte characters.
+      if it == str.size or str[it]: starts.add it
+    return not (token.advance str starts).is-empty
 
 abstract class Token:
-  abstract match str/string pos/int [match-rest] -> bool
+  /**
+  Returns the positions where this token can end, if it starts at any of
+    the given $positions.
 
-class Individual extends Token:
+  Must not modify the given $positions, but may return them.
+  */
+  abstract advance str/string positions/Set -> Set
+
+/** A token that consumes exactly one character. */
+abstract class CharToken extends Token:
+  abstract matches c/int -> bool
+
+  advance str/string positions/Set -> Set:
+    result := {}
+    positions.do: | pos/int |
+      if pos < str.size and matches str[pos]:
+        pos++
+        while pos < str.size and str[pos] == null: pos++
+        result.add pos
+    return result
+
+class Individual extends CharToken:
   c/int
 
   constructor .c:
 
-  match str/string pos/int [match-rest] -> bool:
-    if pos >= str.size:
-      return false
-    if str[pos] == c:
-      return match-rest.call (skip-char_ str pos)
-    return false
+  matches c/int -> bool:
+    return this.c == c
 
-class CharAny extends Token:
-  match str/string pos/int [match-rest] -> bool:
-    if pos >= str.size:
-      return false
-    // TODO(florian): we could exclude new-lines here.
-    return match-rest.call (skip-char_ str pos)
+class CharAny extends CharToken:
+  matches c/int -> bool:
+    return not is-line-terminator_ c
 
-class CharClass extends Token:
+class CharClass extends CharToken:
   is-negated/bool
   individuals/List
   ranges/List
+  classes/List  // Of CharToken, for escapes like `\d` inside of the class.
 
-  constructor --.is-negated --.individuals --.ranges:
+  constructor --.is-negated --.individuals=[] --.ranges=[] --.classes=[]:
 
-  match str/string pos/int [match-rest] -> bool:
-    if pos >= str.size:
-      return false
+  constructor.digit --.is-negated:
+    individuals = []
+    ranges = ['0', '9']
+    classes = []
 
-    individuals.do: | c/int |
-      if str[pos] == c:
-        if is-negated:
-          return false
-        return match-rest.call (skip-char_ str pos)
+  constructor.word --.is-negated:
+    individuals = ['_']
+    ranges = ['a', 'z', 'A', 'Z', '0', '9']
+    classes = []
 
+  constructor.space --.is-negated:
+    individuals = [' ', 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff]
+    ranges = ['\t', '\r', 0x2000, 0x200a]
+    classes = []
+
+  matches c/int -> bool:
+    return is-negated != (contains_ c)
+
+  contains_ c/int -> bool:
+    if individuals.contains c: return true
     for i := 0; i < ranges.size; i += 2:
-      c := str[pos]
-      if ranges[i] <= c <= ranges[i + 1]:
-        if is-negated:
-          return false
-        return match-rest.call (skip-char_ str pos)
+      if ranges[i] <= c <= ranges[i + 1]: return true
+    return classes.any: | token/CharToken | token.matches c
 
-    if is-negated:
-      return match-rest.call (skip-char_ str pos)
-    return false
+/**
+A construct that isn't supported.
+
+It is only an error to use it, so that schemas with such a pattern can still be
+  read, for example to generate code for them.
+*/
+class Unsupported extends CharToken:
+  pattern/string
+
+  constructor .pattern:
+
+  matches c/int -> bool:
+    throw "Unsupported regular expression: $pattern"
+
+  advance str/string positions/Set -> Set:
+    throw "Unsupported regular expression: $pattern"
 
 class Multi extends Token:
   token/Token
   min/int
   max/int?
-  // Since we don't allow captures, there isn't really a difference between eager
-  // and lazy. However, it could affect the performance of evaluation, so we keep
-  // it as a parameter.
-  is-eager/bool
 
-  constructor .token --.min --.max --.is-eager:
+  constructor .token --.min --.max:
 
-  match str/string pos/int [match-rest] -> bool:
-    return match_ str pos --matched-count=0 match-rest
+  advance str/string positions/Set -> Set:
+    min.repeat:
+      if positions.is-empty: return positions
+      positions = token.advance str positions
 
-  match_ str/string pos/int --matched-count/int [match-rest] -> bool:
-    if matched-count < min:
-      return token.match str pos:
-        match_ str it --matched-count=(matched-count + 1) match-rest
+    // A position that was already reached with fewer repetitions doesn't lead
+    // to anything new.
+    result := {}
+    result.add-all positions
+    count := min
+    while not positions.is-empty and (not max or count < max):
+      positions = (token.advance str positions).filter: not result.contains it
+      result.add-all positions
+      count++
+    return result
 
-    if max and matched-count >= max:
-      return match-rest.call pos
+/** A token that doesn't consume anything, but restricts the positions. */
+abstract class Assertion extends Token:
+  abstract holds str/string pos/int -> bool
 
-    if not is-eager:
-      // Try to match the rest first.
-      if match-rest.call pos:
-        return true
+  advance str/string positions/Set -> Set:
+    return positions.filter: holds str it
 
-    sub-match := token.match str pos:
-      // Avoid unnecessary or infinite loops.
-      if it == pos:
-        match-rest.call pos
-      else:
-        match_ str it --matched-count=(matched-count + 1) match-rest
-    if sub-match:
-      return true
-
-    if not is-eager:
-      // We already tried the direct rest-match above.
-      return false
-
-    // Try to match the rest.
-    return match-rest.call pos
-
-class BeginningEnd extends Token:
+class BeginningEnd extends Assertion:
   is-beginning/bool
 
   constructor --.is-beginning:
 
-  match str/string pos/int [match-rest] -> bool:
-    if is-beginning:
-      if pos == 0:
-        return match-rest.call pos
-      return false
-    else:
-      if pos == str.size:
-        return match-rest.call pos
-      return false
+  holds str/string pos/int -> bool:
+    return pos == (is-beginning ? 0 : str.size)
+
+class WordBoundary extends Assertion:
+  static WORD_ ::= CharClass.word --is-negated=false
+  is-negated/bool
+
+  constructor --.is-negated:
+
+  holds str/string pos/int -> bool:
+    // The bytes of multi-byte characters are null or not part of a word.
+    before := pos > 0 ? str[pos - 1] : null
+    after := pos < str.size ? str[pos] : null
+    is-boundary := (is-word_ before) != (is-word_ after)
+    return is-negated != is-boundary
+
+  static is-word_ c/int? -> bool:
+    return c != null and WORD_.matches c
+
+class LookAhead extends Assertion:
+  token/Token
+  is-negated/bool
+
+  constructor .token --.is-negated:
+
+  holds str/string pos/int -> bool:
+    return is-negated == (token.advance str {pos}).is-empty
 
 class Alternatives extends Token:
   tokens/List
 
   constructor .tokens:
 
-  match str/string pos/int [match-rest] -> bool:
+  advance str/string positions/Set -> Set:
+    result := {}
     tokens.do: | token/Token |
-      sub-match := token.match str pos match-rest
-      if sub-match: return true
-    return false
+      result.add-all (token.advance str positions)
+    return result
 
 class Sequence extends Token:
   tokens/List
 
   constructor .tokens:
 
-  match str/string pos/int [match-rest] -> bool:
-    return match_ str pos --index=0 match-rest
-
-  match_ str/string pos/int --index/int [match-rest] -> bool:
-    if index >= tokens.size:
-      return match-rest.call pos
-    token/Token := tokens[index]
-    return token.match str pos:
-      match_ str it --index=(index + 1) match-rest
+  advance str/string positions/Set -> Set:
+    tokens.do: | token/Token |
+      if positions.is-empty: return positions
+      positions = token.advance str positions
+    return positions
 
 class Empty extends Token:
-  match str/string pos/int [match-rest] -> bool:
-    return match-rest.call pos
+  advance str/string positions/Set -> Set:
+    return positions
+
+is-line-terminator_ c/int -> bool:
+  return c == '\n' or c == '\r' or c == 0x2028 or c == 0x2029
 
 parse str/string -> Regex:
   parser := Parser_ str
@@ -201,10 +245,11 @@ class Parser_:
     if c == '.':
       return CharAny
     if c == '\\':
-      c = consume-char_
-      if not c:
-        throw "Expected escaped character"
-      return Individual (map-escaped-char_ c)
+      if peek-char_ == 'b' or peek-char_ == 'B':
+        return WordBoundary --is-negated=(consume-char_ == 'B')
+      escaped := parse-escape_
+      if escaped is int: return Individual escaped
+      return escaped
     if c == '^':
       return BeginningEnd --is-beginning
     if c == '$':
@@ -215,92 +260,173 @@ class Parser_:
         throw "Expected ']'"
       return result
     if c == '(':
-      result := parse-alternative --delimiter=')'
-      if consume-char_ != ')':
-        throw "Expected ')'"
-      return result
+      return parse-group_
     return Individual c
 
-  parse-lazy_ -> bool:
+  /** Parses a group. The opening parenthesis has already been consumed. */
+  parse-group_ -> Token:
+    is-look-ahead := false
+    is-negated := false
+    is-supported := true
     if peek-char_ == '?':
       consume-char_
-      return true
-    return false
+      kind := consume-char_
+      if kind == '=' or kind == '!':
+        is-look-ahead = true
+        is-negated = kind == '!'
+      else if kind == '<' and (peek-char_ == '=' or peek-char_ == '!'):
+        consume-char_
+        is-supported = false
+      else if kind == '<':
+        // A named group. There are no captures, so the name isn't needed.
+        while consume-char_ != '>':
+          if pos >= str.size: throw "Expected '>'"
+      else if kind != ':':
+        // An extension of another language, like the flags in `(?i)`.
+        is-supported = false
+    result := parse-alternative --delimiter=')'
+    if consume-char_ != ')':
+      throw "Expected ')'"
+    if not is-supported: return Unsupported str
+    return is-look-ahead ? LookAhead result --is-negated=is-negated : result
 
-  parse-number_ -> int?:
+  /**
+  Parses an escape sequence. The backslash has already been consumed.
+
+  Returns a character (as an integer) or a $CharToken.
+  */
+  parse-escape_ -> any:
+    c := consume-char_
+    if not c: throw "Expected escaped character"
+    if c == 'd' or c == 'D': return CharClass.digit --is-negated=(c == 'D')
+    if c == 'w' or c == 'W': return CharClass.word --is-negated=(c == 'W')
+    if c == 's' or c == 'S': return CharClass.space --is-negated=(c == 'S')
+    if c == 'x': return parse-hex_ 2
+    if c == 'u':
+      if peek-char_ == '{':
+        end := str.index-of "}" pos
+        if end == -1: throw "Expected '}': $str"
+        consume-char_
+        result := parse-hex_ (end - pos)
+        consume-char_
+        return result
+      result := parse-hex_ 4
+      if 0xd800 <= result <= 0xdbff and str[pos..].starts-with "\\u":
+        // The first half of a surrogate pair.
+        start := pos
+        pos += 2
+        if peek-char_ != '{':
+          low := parse-hex_ 4
+          if 0xdc00 <= low <= 0xdfff:
+            return 0x10000 + ((result - 0xd800) << 10) + (low - 0xdc00)
+        pos = start
+      return result
+    if c == 'c':
+      letter := consume-char_
+      if not letter or not ('a' <= letter <= 'z' or 'A' <= letter <= 'Z'):
+        throw "Expected letter after '\\c': $str"
+      return letter & 0x1f
+    if '1' <= c <= '9': return Unsupported str
+    if c == 'k' or c == 'p' or c == 'P':
+      // Skip the name of the group or property. Some languages also allow a
+      // property without braces: `\pL`.
+      if peek-char_ == (c == 'k' ? '<' : '{'):
+        end := str.index-of (c == 'k' ? ">" : "}") pos
+        if end == -1: throw "Expected name: $str"
+        pos = end + 1
+      else:
+        consume-char_
+      return Unsupported str
+    return map-escaped-char_ c
+
+  parse-hex_ digits/int -> int:
+    if digits < 1 or pos + digits > str.size:
+      throw "Expected hexadecimal number: $str"
+    result := int.parse str[pos..pos + digits] --radix=16 --if-error=:
+      throw "Expected hexadecimal number: $str"
+    pos += digits
+    return result
+
+  parse-number_ -> int:
     start := pos
     result := 0
     while true:
       c := peek-char_
-      if not '0' <= c <= '9':
+      if not c or not '0' <= c <= '9':
         break
       consume-char_
       result = result * 10 + (c - '0')
-    return pos == start ? null : result
+    if pos == start: throw "Expected number: $str"
+    return result
 
   parse-char-class -> Token:
-    start := pos
     is-negated := false
-    individuals := List
-    ranges := List
-    change-next-to-range := false
+    individuals := []
+    ranges := []
+    classes := []
+    if peek-char_ == '^':
+      consume-char_
+      is-negated = true
     while pos < str.size:
-      c := peek-char_
-      if c == ']':
-        if change-next-to-range:
-          individuals.add '-'
-        return CharClass --is-negated=is-negated --individuals=individuals --ranges=ranges
-      if c == '^' and pos == start:
-        consume-char_
-        is-negated = true
+      if peek-char_ == ']':
+        return CharClass
+            --is-negated=is-negated
+            --individuals=individuals
+            --ranges=ranges
+            --classes=classes
+      from := parse-class-char_
+      if from is CharToken:
+        classes.add from
         continue
-      else if c == '-' and not individuals.is-empty and not change-next-to-range:
-        change-next-to-range = true
+      // A '-' is only a range if there is a character on both sides.
+      if peek-char_ == '-' and pos + 1 < str.size and str[pos + 1] != ']':
+        start := pos
         consume-char_
-      else:
-        consume-char_
-        if c == '\\':
-          // TODO(florian): we could recognize some character classes here.
-          c = map-escaped-char_ consume-char_
-        individuals.add c
-
-        if change-next-to-range:
-          change-next-to-range = false
-          to := individuals.remove-last
-          from := individuals.remove-last
+        to := parse-class-char_
+        if to is int:
           ranges.add from
           ranges.add to
+          continue
+        pos = start
+      individuals.add from
     throw "Expected ']'"
+
+  parse-class-char_ -> any:
+    c := consume-char_
+    if c == '\\': return parse-escape_
+    return c
 
   parse-multi -> Token:
     token := parse-atom
     while pos < str.size:
       c := peek-char_
+      min/int := 0
+      max/int? := null
       // Handle the modifiers (`+`, `?`, ...)
       if c == '?':
         consume-char_
-        token = Multi token --min=0 --max=1 --is-eager=(not parse-lazy_)
+        max = 1
       else if c == '*':
         consume-char_
-        token = Multi token --min=0 --max=null --is-eager=(not parse_lazy_)
       else if c == '+':
         consume-char_
-        token = Multi token --min=1 --max=null --is-eager=(not parse_lazy_)
+        min = 1
       else if c == '{':
         consume-char_
-        min := parse-number_
-        max := min
+        min = parse-number_
         if peek-char_ == ',':
           consume-char_
           if peek-char_ != '}':
             max = parse-number_
-          else:
-            max = null
+        else:
+          max = min
         if not consume-char_ == '}':
           throw "Expected '}': $str"
-        token = Multi token --min=min --max=max --is-eager=(not parse-lazy_)
       else:
         break
+      // Lazy modifiers only matter for captures, which we don't have.
+      if peek-char_ == '?': consume-char_
+      token = Multi token --min=min --max=max
     return token
 
   parse-sequence --delimiter/int? -> Token?:
@@ -320,22 +446,13 @@ class Parser_:
       return tokens[0]
     return Sequence tokens
 
-  parse-alternative --delimiter/int? -> Token?:
-    tokens := List
-    while pos < str.size:
+  parse-alternative --delimiter/int? -> Token:
+    tokens := []
+    while true:
       tokens.add (parse-sequence --delimiter=delimiter)
-      c := peek-char_
-      if c == '|':
-        consume-char_
-        continue
-      if c == delimiter:
-        break
-      if delimiter != null and c == null:
-        throw "Expected delimiter: '$delimiter'"
-      throw "Expected character: '$c'"
+      if peek-char_ != '|': break
+      consume-char_
 
-    if tokens.size == 0:
-      return Empty
     if tokens.size == 1:
       return tokens[0]
     return Alternatives tokens
